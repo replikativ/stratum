@@ -6,6 +6,8 @@
             [stratum.dataset :as dataset]
             [stratum.index :as idx]
             [stratum.query :as q]
+            [stratum.tablecloth]
+            [tech.v3.dataset :as tds]
             [konserve.store :as kstore]
             [clojure.java.io :as io])
   (:import [org.apache.parquet.hadoop.example ExampleParquetWriter GroupWriteSupport]
@@ -393,7 +395,9 @@
                              :agg [[:count]]})]
           (is (= 10 (long (:count (first not-null)))))
           (is (= 10 (long (:count (first is-null)))))
-          (is (= 10 (long (:count (first dbl-null))))))
+          (is (= 10 (long (:count (first dbl-null)))))
+          (is (= (mapv #(get % "maybe_long") rows) (vec (tds/column ds :maybe_long))))
+          (is (= (mapv #(get % "maybe_dbl") rows) (vec (tds/column ds :maybe_dbl)))))
         (finally (.delete path))))))
 
 (deftest parquet-dataset-null-string-test
@@ -420,6 +424,7 @@
           ;; 10 of 30 have tag (i % 3 == 0); 20 are NULL.
           (is (= 10 (long (:count (first not-null)))))
           (is (= 20 (long (:count (first is-null)))))
+          (is (= (mapv #(get % "tag") rows) (vec (tds/column ds :tag))))
           ;; Distinct values seen: v0, v3, v1, v4, v2 (cycling i mod 5
           ;; over i ∈ {0,3,6,9,12,15,18,21,24,27}), plus the NULL row.
           (let [vals (set (mapv :tag distinct-tags))]

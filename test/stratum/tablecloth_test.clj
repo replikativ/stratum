@@ -455,3 +455,45 @@
         (is (= ["B" "A" "B" nil "B" "A" "B" nil] (vec (:asset joined))))
         (is (= (repeat 8 nil) (seq (:empty joined))))))
     (is (= [nil nil] (vec (:empty (csv/from-maps [{:empty nil} {:empty nil}])))))))
+
+(deftest temporal-readers-preserve-open-bounds-and-wide-epoch-days-test
+  (let [store (new-mem-store (atom {}) {:sync? true})]
+    (doseq [unit [:days :seconds]]
+      (let [source (dataset/make-dataset
+                    {:start (long-array [Long/MIN_VALUE 1])
+                     :end (long-array [0 Long/MAX_VALUE])}
+                    {:metadata {:bitemporal {:valid {:from-col :start :to-col :end :unit unit}}}})
+            indexed (dataset/ensure-indexed source)
+            restored (dataset/load store (dataset/generation-id (dataset/seal-generation! indexed store)))]
+        (doseq [data [source indexed restored]]
+          (is (= [Long/MIN_VALUE 1] (vec (tc/column data :start))))
+          (is (= [0 Long/MAX_VALUE] (vec (tc/column data :end))))
+          (is (zero? (.getCardinality ^org.roaringbitmap.RoaringBitmap (ds-proto/missing data))))))))
+  (let [wide-day (inc (long Integer/MAX_VALUE))
+        data (dataset/make-dataset {:date {:type :int64 :temporal-unit :days
+                                          :data (long-array [wide-day Long/MIN_VALUE])}})]
+    (is (= [(java.time.LocalDate/ofEpochDay wide-day) nil] (vec (tc/column data :date))))))
+
+(deftest tech-dataset-roundtrip-keeps-missing-strings-test
+  (let [data (dataset/make-dataset {:asset [nil "" "A"]})]
+    (is (= [{:asset nil} {:asset ""} {:asset "A"}]
+           (q/q {:from (interop/->tech-dataset data) :select [:asset]})))))
+
+(deftest indexed-bridge-checks-exact-null-sentinels-test
+  (let [value (inc Long/MIN_VALUE)
+        editable (-> (dataset/make-dataset {:x (long-array 0)})
+                     dataset/ensure-indexed
+                     transient
+                     (dataset/append! {:x value}))]
+    (is (= [value] (vec (tc/column editable :x))))
+    (is (= [value] (vec (tc/column (persistent! editable) :x))))
+    (let [index (idx/index-from-seq :int64 [value Long/MIN_VALUE])
+          ds (dataset/make-dataset {:x (idx/idx-delete index 0)})]
+      (is (= [nil] (vec (tc/column ds :x)))))))
+
+(deftest reserved-names-remain-accessible-as-columns-test
+  (let [data (dataset/make-dataset {:name ["column value"] :columns [10]}
+                                   {:name "dataset name"})]
+    (is (= "dataset name" (:name data)))
+    (is (= ["column value"] (vec (ds/column data :name))))
+    (is (= [10] (vec (ds/column data :columns))))))

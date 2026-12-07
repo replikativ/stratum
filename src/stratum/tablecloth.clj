@@ -26,6 +26,7 @@
             [stratum.chunk :as chunk]
             [stratum.dataset :as dataset]
             [stratum.column :as column]
+            [org.replikativ.persistent-sorted-set :as pss]
             [tech.v3.dataset :as ds]
             [tech.v3.dataset.protocols :as ds-proto]
             [tech.v3.dataset.impl.dataset :as ds-impl]
@@ -36,6 +37,7 @@
   (:import [java.time Instant LocalDate]
            [org.roaringbitmap RoaringBitmap]
            [stratum.dataset StratumDataset]
+           [stratum.index ChunkEntry]
            [tech.v3.dataset.impl.dataset Dataset]
            [tech.v3.dataset.impl.column Column]
            [tech.v3.datatype Buffer DoubleReader LongReader ObjectReader]))
@@ -100,7 +102,7 @@
       (let [n (long (count col))
             ^"[Ljava.lang.String;" str-array (make-array String n)]
         (dotimes [i n]
-          (aset str-array i (str (nth col i))))
+          (aset str-array i (some-> (nth col i) str)))
         ;; Return raw array - will be passed through encode-column
         str-array)
 
@@ -189,21 +191,29 @@
                 (recur (bit-and bits (unchecked-dec bits)))))))))))
 
 (defn- column-missing
-  ^RoaringBitmap [{:keys [data index type validity nullable? no-sentinel-null?]}]
+  ^RoaringBitmap [{:keys [data index type validity nullable? no-sentinel-null? axis-kw]}]
   (let [missing (RoaringBitmap.)]
     (cond
+      axis-kw
+      nil
+
       index
-      (let [total (idx/idx-length index)
-            null-count (:null-count (idx/idx-stats index) 0)]
-        (cond
-          (zero? (long null-count)) nil
-          (= null-count total) (.add missing (long 0) (long total))
-          :else (idx/idx-scan-with-stats
-                 index
-                 (fn [arr stats offset]
-                   (when (pos? (long (:null-count stats)))
-                     (let [n (long (:count stats))]
-                       (add-missing! missing (chunk/scan-validity arr type n) offset n)))))))
+      (let [parquet? (= :parquet (:source (meta index)))]
+        (loop [entries (seq (pss/slice (idx/idx-tree index) nil nil)) offset 0]
+          (when-let [^ChunkEntry entry (first entries)]
+            (let [col-chunk (.chunk entry)
+                  n (long (chunk/chunk-length col-chunk))
+                  null-count (:null-count (.stats entry))]
+              (cond
+                ;; Known footer counts avoid decoding all-valid or all-null
+                ;; row groups. Heap chunk stats can round integer sentinels.
+                (and parquet? (= null-count 0)) nil
+                (and parquet? (= null-count n)) (.add missing (long offset) (+ offset n))
+                :else (let [bits (if (chunk/col-transient? col-chunk)
+                                   (chunk/scan-validity (chunk/chunk-data col-chunk) type n)
+                                   (chunk/chunk-validity col-chunk))]
+                        (add-missing! missing bits offset n)))
+              (recur (next entries) (+ offset n))))))
 
       (#{:int64 :float64} type)
       (add-missing! missing
@@ -222,24 +232,31 @@
   ^Buffer [^Buffer raw ^RoaringBitmap missing unit]
   (let [n (.lsize raw)]
     (case unit
-      (:micros :millis :days)
+      (:micros :millis)
       (let [[datatype decode] (case unit
                                 :micros [:packed-instant
                                          (fn [^long v]
                                            (Instant/ofEpochSecond (quot v 1000000)
                                                                   (* (rem v 1000000) 1000)))]
-                                :millis [:packed-milli-instant #(Instant/ofEpochMilli %)]
-                                :days [:packed-local-date #(LocalDate/ofEpochDay %)])]
+                                :millis [:packed-milli-instant #(Instant/ofEpochMilli %)])]
         (reify Buffer
           (lsize [_] n)
           (elemwiseDatatype [_] datatype)
           (readLong [_ i]
             (if (.contains missing (unchecked-int i))
-              (if (= unit :days) Integer/MIN_VALUE Long/MIN_VALUE)
+              Long/MIN_VALUE
               (.readLong raw i)))
           (readObject [_ i]
             (when-not (.contains missing (unchecked-int i))
               (decode (.readLong raw i))))))
+
+      :days
+      (reify ObjectReader
+        (lsize [_] n)
+        (elemwiseDatatype [_] :local-date)
+        (readObject [_ i]
+          (when-not (.contains missing (unchecked-int i))
+            (LocalDate/ofEpochDay (.readLong raw i)))))
 
       (:nanos :seconds)
       (reify ObjectReader
@@ -255,7 +272,7 @@
       raw)))
 
 (defn- stratum-column->tech
-  ^Column [col-name {:keys [data dict temporal-unit] :as column}]
+  ^Column [col-name {:keys [data index dict temporal-unit axis-kw] :as column}]
   (let [raw (raw-reader column)
         missing (column-missing column)
         values (cond
@@ -271,9 +288,11 @@
                              (.get ^java.util.List dict code)
                              (aget ^"[Ljava.lang.String;" dict code)))))))
 
-                 temporal-unit (temporal-reader raw missing temporal-unit)
+                 ;; Bitemporal axes use the full long range for open bounds.
+                 (and temporal-unit (not axis-kw)) (temporal-reader raw missing temporal-unit)
                  :else (or data raw))
         metadata (cond-> {:name col-name}
+                   index (assoc :stratum/index index)
                    dict (assoc :categorical? true))]
     (col-impl/construct-column missing values metadata)))
 
@@ -283,7 +302,8 @@
 
 (defn ->tech-dataset
   "Wrap a Stratum dataset as a tech.ml.dataset, sharing arrays and indices.
-   Dictionary strings and temporal objects are decoded on read."
+   Dictionary strings and temporal objects are decoded on read.
+   Create a fresh view after any edit to a transient dataset."
   [ds]
   (ds-impl/construct-dataset (mapv val (seq ds)) (meta ds)))
 
