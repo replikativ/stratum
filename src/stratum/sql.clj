@@ -2069,6 +2069,12 @@
     (or (empty? select-columns) (not (sequential? results)) (empty? results))
     results
 
+    ;; Direct scan projection already emitted this exact row layout.
+    (and (= (:stratum.query.projection/column-names (meta results)) (mapv :key select-columns))
+         (every? (fn [{:keys [type key source]}] (and (= :ref type) (= key (or source key))))
+                 select-columns))
+    results
+
     :else
     (let [;; Discover agg keys by removing known ref keys from result keys
           ref-keys (set (keep (fn [spec]

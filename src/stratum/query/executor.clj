@@ -13,6 +13,7 @@
             [stratum.query.prepare :as prep]
             [stratum.query.normalization :as norm]
             [stratum.query.predicate :as pred]
+            [stratum.query.projection :as projection]
             [stratum.query.estimate :as est]
             [stratum.query.expression :as expr]
             [stratum.query.columns :as cols]
@@ -1049,6 +1050,22 @@
 
 ;; --- Projection -------------------------------------------------------------
 
+(defn- projection-scan
+  "Read raw scan predicates without building the full-length mask columns."
+  [input]
+  (loop [node input, filters '()]
+    (cond
+      (or (instance? PScan node) (instance? PChunkedScan node))
+      (assoc node :preds (into (scan-preds node) cat filters))
+
+      (or (instance? PSIMDFilter node) (instance? PMaskFilter node))
+      (recur (:input node) (conj filters (:predicates node))))))
+
+(defn- try-scan-projection [node order limit offset columnar?]
+  (when (and projection/*enabled* (instance? PProject node))
+    (when-let [scan (projection-scan (:input node))]
+      (projection/try-projection (:items node) scan order limit offset columnar?))))
+
 (defn- execute-project [node columnar?]
   ;; ctx may already carry prepared `:preds` (from a `PSIMDFilter`/`PMaskFilter`
   ;; child that ran `prepare-preds`) or raw `:preds` (when the lifted scan
@@ -1056,9 +1073,10 @@
   ;; normalises both: raw preds get the full prepare pipeline (string preds
   ;; → mask, dict resolution, SIMD/mask split); already-prepared preds round-
   ;; trip safely (the pipeline is idempotent for SIMD-eligible forms).
-  (let [ctx (execute-node (:input node))
-        [preds columns length] (prepare-node-preds [] ctx)]
-    (x/execute-projection preds (:items node) columns length columnar?)))
+  (or (try-scan-projection node nil nil nil columnar?)
+      (let [ctx (execute-node (:input node))
+            [preds columns length] (prepare-node-preds [] ctx)]
+        (x/execute-projection preds (:items node) columns length columnar?))))
 
 ;; --- Window -----------------------------------------------------------------
 
@@ -1341,17 +1359,23 @@
       (having-fast-path-on-ctx results (:predicates node))
       (post/apply-having results (:predicates node)))))
 
-(defn- execute-sort [node results]
-  (let [results (or results (execute-node (:input node)))]
-    (post/apply-order results (:order-specs node) (:limit node) (:offset node))))
+(defn- execute-sort [node columnar?]
+  (or (try-scan-projection (:input node) (:order-specs node) (:limit node) (:offset node) columnar?)
+      (post/apply-order (execute-node (:input node)) (:order-specs node) (:limit node) (:offset node))))
 
 (defn- execute-distinct [node results]
   (let [results (or results (execute-node (:input node)))]
     (post/apply-distinct results)))
 
-(defn- execute-limit [node results]
-  (let [results (or results (execute-node (:input node)))]
-    (post/apply-limit-offset results (:limit node) (:offset node))))
+(defn- execute-limit [node columnar?]
+  (let [input (:input node)
+        limit (:limit node)
+        offset (:offset node)]
+    (or (if (instance? PSort input)
+          (when (and (nil? (:limit input)) (nil? (:offset input)))
+            (try-scan-projection (:input input) (:order-specs input) limit offset columnar?))
+          (try-scan-projection input nil limit offset columnar?))
+        (post/apply-limit-offset (execute-node input) limit offset))))
 
 ;; ============================================================================
 ;; Main dispatch
@@ -1514,9 +1538,9 @@
      ;; Post-processing
     (instance? PWindow node)   (execute-window node columnar? nil)
     (instance? PHaving node)   (execute-having node nil)
-    (instance? PSort node)     (execute-sort node nil)
+    (instance? PSort node)     (execute-sort node columnar?)
     (instance? PDistinct node) (execute-distinct node nil)
-    (instance? PLimit node)    (execute-limit node nil)
+    (instance? PLimit node)    (execute-limit node columnar?)
 
     :else (throw (ex-info (str "Unknown physical node: " (type node)) {:node node}))))
 
@@ -1556,6 +1580,14 @@
 ;; ============================================================================
 ;; High-level entry points (plan → optimize → execute)
 ;; ============================================================================
+
+(defn- defer-scan-filters?
+  [{:keys [select join agg group having window distinct]}]
+  (and projection/*enabled* (seq select)
+       (not (or (seq join) (seq agg) (seq group) (seq having) (seq window) distinct))
+       (every? #(or (keyword? %)
+                    (and (sequential? %) (= :as (first %)) (keyword? (second %))))
+               select)))
 
 (defn- prepare-and-build
   "Run the shared lowering passes (`prepare-query`) and then build a
@@ -1599,7 +1631,7 @@
 
           :else [query columns nil])
         {:keys [preds aggs group select columns columns-meta string-items]}
-        (prep/prepare-query query columns length)
+        (prep/prepare-query (assoc query :defer-scan-filters? (defer-scan-filters? query)) columns length)
         ;; Rebuild a query map for build-logical-plan with the
         ;; lowered slots in place. `:from` becomes the cleaned
         ;; columns map (containing temp materialized columns).
@@ -1630,9 +1662,11 @@
    they shouldn't appear in the user-visible output."
   [results having-only-keys order-only-keys]
   (let [drop-ks (concat having-only-keys order-only-keys)]
-    (if (and (sequential? results) (seq drop-ks))
-      (mapv #(if (map? %) (apply dissoc % drop-ks) %) results)
-      results)))
+    (cond
+      (empty? drop-ks) results
+      (sequential? results) (mapv #(if (map? %) (apply dissoc % drop-ks) %) results)
+      (and (map? results) (contains? results :n-rows)) (apply dissoc results drop-ks)
+      :else results)))
 
 (defn run-query
   "Lower the query, build logical plan, optimize to physical, execute.

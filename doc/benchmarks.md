@@ -2,6 +2,23 @@
 
 Performance comparison of Stratum vs DuckDB across standard analytical benchmarks. Primary results on an 8-core Intel Lunar Lake laptop (10M rows), with partial 100M-row results from a 20-core AMD EPYC server.
 
+## Wide ordered reads
+
+Run `clojure -M:wide-read` after compiling Java with `clojure -T:build compile-java`. The benchmark compares eight-column market-bar reads on 263,000 indexed rows against DuckDB 1.5.3 with one thread. It checks result equality and measures both a full window and a selective date window. Use `clojure -M:wide-read 1000 5` to set rows per asset and the number of measured runs.
+
+The benchmark separates Stratum's index materialization and row sort from total execution. DuckDB reports JDBC execution without fetching and execution with all eight columns copied into Clojure row maps. `heap-mib` counts allocations on the benchmark's JVM thread, so DuckDB's native memory and worker allocations are outside that measurement. Both plans are printed for inspection.
+
+### Selection projection comparison
+
+Run `clojure -M:wide-read 5260 9 legacy` to disable the selection projection for a same-build comparison. On the same fixture and machine, the following medians include SQL preparation and result construction. Both paths returned identical results. DuckDB's equivalent ordered JDBC row-map path took 148–149 ms for the full window and 3.1–3.2 ms for the selective window across the two runs.
+
+| Stratum path | Legacy full | Selection full | Legacy selective | Selection selective |
+|---|---:|---:|---:|---:|
+| Ordered row maps | 538 ms | 88 ms | 117 ms | 6.1 ms |
+| Unordered column arrays | 237 ms | 4.6 ms | 110 ms | 2.0 ms |
+
+The ordered row path allocated 75 MiB on the calling JVM thread for the full window and 2 MiB for the selective window, down from 499 MiB and 139 MiB. The selection path compacts primitive payload columns after filtering, orders a permutation, and constructs row maps at the output boundary. The count path is outside this projection change. [Execution path and DuckDB source comparison](query-engine.md#scan-selections-and-ordered-projections)
+
 ## Methodology
 
 - **Warmup**: 5 iterations (10M) / 2 iterations (100M) before measurement
