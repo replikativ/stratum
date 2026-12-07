@@ -253,6 +253,35 @@
           (is (vector? row0))
           (is (= 2 (count row0))))))))
 
+(deftest row-readers-match-the-concrete-wrapper-test
+  (let [source (dataset/make-dataset
+                (array-map
+                 :asset ["B" nil ""]
+                 :date {:type :int64 :temporal-unit :micros
+                        :data (long-array [-1 Long/MIN_VALUE 1372])}
+                 :count (idx/index-from-seq :int64 [(inc Long/MIN_VALUE) Long/MIN_VALUE 3])
+                 :price {:type :float64 :data (double-array [1.5 2.5 3.5])
+                         :validity (long-array [2r101])}
+                 :bound {:type :int64 :data (long-array [Long/MIN_VALUE 0 Long/MAX_VALUE])
+                         :temporal-unit :micros :axis-kw :valid}
+                 :bits {:type :int64 :data (long-array [Long/MIN_VALUE 0 1])
+                        :no-sentinel-null? true}))
+        wrapped (interop/->tech-dataset source)]
+    (doseq [options [{} {:nil-missing? true} {:copying? false}
+                     {:copying? false :nil-missing? true}]]
+      (let [rows (ds/mapseq-reader source options)
+            rowvecs (ds/value-reader source options)
+            first-row (nth rowvecs 0)]
+        (is (= (mapv #(into {} %) (ds/mapseq-reader wrapped options))
+               (mapv #(into {} %) rows)))
+        (is (= (mapv vec (ds/value-reader wrapped options))
+               (mapv vec rowvecs)))
+        (is (= (mapv vec (subvec (vec (ds/value-reader wrapped options)) 1))
+               (mapv vec (dtype/sub-buffer rowvecs 1 2))))
+        (is (= (get options :copying? true) (vector? first-row)))
+        (is (= "B" (nth first-row 0)))
+        (is (= (boolean (:nil-missing? options)) (contains? (nth rows 1) :asset)))))))
+
 (deftest stratum-dataset-missing-values-test
   (testing "StratumDataset PMissing protocol with NaN and Long.MIN_VALUE sentinels"
     (let [ds (dataset/make-dataset

@@ -35,12 +35,14 @@
             [tech.v3.datatype.datetime.packing]
             [tech.v3.datatype.protocols :as dtype-proto])
   (:import [java.time Instant LocalDate]
+           [java.util LinkedHashMap List]
+           [clojure.lang IFn$LO]
            [org.roaringbitmap RoaringBitmap]
            [stratum.dataset StratumDataset]
            [stratum.index ChunkEntry]
            [tech.v3.dataset.impl.dataset Dataset]
            [tech.v3.dataset.impl.column Column]
-           [tech.v3.datatype Buffer DoubleReader LongReader ObjectReader]))
+           [tech.v3.datatype Buffer DoubleReader FastStruct LongReader ObjectReader]))
 
 (set! *warn-on-reflection* true)
 
@@ -236,17 +238,26 @@
           (.add missing i))))
     missing))
 
+(defn- decode-epoch [unit ^long v]
+  (case unit
+    :micros (Instant/ofEpochSecond (quot v 1000000) (* (rem v 1000000) 1000))
+    :millis (Instant/ofEpochMilli v)
+    :days (LocalDate/ofEpochDay v)
+    :seconds (Instant/ofEpochSecond v)
+    :nanos (Instant/ofEpochSecond (quot v 1000000000) (rem v 1000000000))
+    v))
+
+(defn- dictionary-value [dict ^long code]
+  (if (instance? List dict)
+    (.get ^List dict (int code))
+    (aget ^"[Ljava.lang.String;" dict (int code))))
+
 (defn- temporal-reader
   ^Buffer [^Buffer raw ^RoaringBitmap missing unit]
   (let [n (.lsize raw)]
     (case unit
       (:micros :millis)
-      (let [[datatype decode] (case unit
-                                :micros [:packed-instant
-                                         (fn [^long v]
-                                           (Instant/ofEpochSecond (quot v 1000000)
-                                                                  (* (rem v 1000000) 1000)))]
-                                :millis [:packed-milli-instant #(Instant/ofEpochMilli %)])]
+      (let [datatype (if (= unit :micros) :packed-instant :packed-milli-instant)]
         (reify Buffer
           (lsize [_] n)
           (elemwiseDatatype [_] datatype)
@@ -256,26 +267,15 @@
               (.readLong raw i)))
           (readObject [_ i]
             (when-not (.contains missing (unchecked-int i))
-              (decode (.readLong raw i))))))
+              (decode-epoch unit (.readLong raw i))))))
 
-      :days
+      (:days :nanos :seconds)
       (reify ObjectReader
         (lsize [_] n)
-        (elemwiseDatatype [_] :local-date)
+        (elemwiseDatatype [_] (if (= unit :days) :local-date :instant))
         (readObject [_ i]
           (when-not (.contains missing (unchecked-int i))
-            (LocalDate/ofEpochDay (.readLong raw i)))))
-
-      (:nanos :seconds)
-      (reify ObjectReader
-        (lsize [_] n)
-        (elemwiseDatatype [_] :instant)
-        (readObject [_ i]
-          (when-not (.contains missing (unchecked-int i))
-            (let [v (.readLong raw i)]
-              (if (= unit :seconds)
-                (Instant/ofEpochSecond v)
-                (Instant/ofEpochSecond (quot v 1000000000) (rem v 1000000000)))))))
+            (decode-epoch unit (.readLong raw i)))))
 
       raw)))
 
@@ -291,10 +291,7 @@
                      (elemwiseDatatype [_] :string)
                      (readObject [_ i]
                        (when-not (.contains missing (unchecked-int i))
-                         (let [code (int (.readLong raw i))]
-                           (if (instance? java.util.List dict)
-                             (.get ^java.util.List dict code)
-                             (aget ^"[Ljava.lang.String;" dict code)))))))
+                         (dictionary-value dict (.readLong raw i))))))
 
                  ;; Bitemporal axes use the full long range for open bounds.
                  (and temporal-unit (not axis-kw)) (temporal-reader raw missing temporal-unit)
@@ -314,6 +311,100 @@
    Create a fresh view after any edit to a transient dataset."
   [ds]
   (ds-impl/construct-dataset (mapv val (seq ds)) (meta ds)))
+
+(defn- null-sentinel? [type value]
+  (case type
+    :int64 (= Long/MIN_VALUE (long value))
+    :float64 (Double/isNaN (double value))
+    false))
+
+(defn- indexed-cell [index type axis-kw]
+  (let [parquet? (= :parquet (:source (meta index)))]
+    (fn [^long row]
+      (let [[^ChunkEntry entry offset] (pss/get-nth (idx/idx-tree index) row)
+            col-chunk (.chunk entry)]
+        (when-not (and parquet? (not axis-kw)
+                       (= (:null-count (.stats entry)) (chunk/chunk-length col-chunk)))
+          (let [;; Parquet and transient chunks derive validity from sentinels.
+                ;; Asking for a Parquet bitmap here would scan the entire group.
+                sentinel? (and (not axis-kw) (or parquet? (chunk/col-transient? col-chunk)))
+                validity (when-not (or axis-kw sentinel?)
+                           (chunk/chunk-validity col-chunk))]
+            (when (or (nil? validity) (chunk/validity-row-valid? validity offset))
+              (let [value (case type
+                            :int64 (chunk/read-long col-chunk offset)
+                            :float64 (chunk/read-double col-chunk offset))]
+                (when-not (and sentinel? (null-sentinel? type value))
+                  value)))))))))
+
+(defn- column-cell
+  [{:keys [data index type validity nullable? no-sentinel-null? dict temporal-unit axis-kw]
+    :as col}]
+  (let [^IFn$LO read-cell
+        (if data
+          (let [raw (raw-reader col)
+                validity (when-not axis-kw validity)
+                sentinel? (and (not axis-kw) (nil? validity) (not no-sentinel-null?)
+                               (not= false nullable?))]
+            (fn [^long row]
+              (when (or (nil? validity) (chunk/validity-row-valid? validity row))
+                (let [value (.readObject raw row)]
+                  (when-not (and sentinel? (null-sentinel? type value))
+                    value)))))
+          (indexed-cell index type axis-kw))]
+    (cond
+      dict (fn [^long row]
+             (when-some [code (.invokePrim read-cell row)]
+               (dictionary-value dict code)))
+      (and temporal-unit (not axis-kw))
+      (fn [^long row]
+        (when-some [value (.invokePrim read-cell row)]
+          (decode-epoch temporal-unit value)))
+      :else read-cell)))
+
+(defn- rowvecs
+  ^Buffer [ds options]
+  (let [columns (dataset/columns ds)
+        cells (mapv column-cell (vals columns))
+        n-cols (count cells)
+        n-rows (if (seq columns) (dataset/row-count ds) 0)
+        copying? (get options :copying? true)]
+    (reify ObjectReader
+      (lsize [_] n-rows)
+      (readObject [_ row]
+        (when (or (neg? row) (>= row n-rows))
+          (throw (IndexOutOfBoundsException. (str row))))
+        (if copying?
+          (mapv (fn [^IFn$LO cell] (.invokePrim cell row)) cells)
+          (reify ObjectReader
+            (lsize [_] n-cols)
+            (readObject [_ i]
+              (.invokePrim ^IFn$LO (nth cells i) row))))))))
+
+(defn- rows
+  ^Buffer [ds options]
+  (let [values (rowvecs ds options)
+        names (vec (keys (dataset/columns ds)))
+        all-keys (LinkedHashMap.)
+        nil-missing? (:nil-missing? options)]
+    (dotimes [i (count names)]
+      (.put all-keys (nth names i) i))
+    (reify ObjectReader
+      (lsize [_] (.lsize values))
+      (readObject [_ row]
+        (let [row-values (.readObject values row)
+              keys (if nil-missing?
+                     all-keys
+                     (reduce-kv (fn [^LinkedHashMap keys i name]
+                                  (if (nil? (nth row-values i))
+                                    (let [^LinkedHashMap keys (if (identical? keys all-keys)
+                                                               (.clone all-keys)
+                                                               keys)]
+                                      (.remove keys name)
+                                      keys)
+                                    keys))
+                                all-keys names))]
+          (FastStruct. keys row-values))))))
 
 (defn- select-validity
   ^longs [^longs validity ^Buffer indices]
@@ -392,8 +483,8 @@
               (let [col-name (if (string? col-name) (keyword col-name) col-name)]
                 (or (ds col-name)
                     (throw (RuntimeException. (str "Column not found: " col-name))))))
-    :rows (fn [ds options] (ds-proto/rows (->tech-dataset ds) options))
-    :rowvecs (fn [ds options] (ds-proto/rowvecs (->tech-dataset ds) options))}
+    :rows rows
+    :rowvecs rowvecs}
    ds-proto/PRowCount
    {:row-count (fn ^long [ds] (long (dataset/row-count ds)))}
    ds-proto/PColumnCount
