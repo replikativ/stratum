@@ -210,6 +210,14 @@
                                                  (when-not (= :index (:source v)) k))
                                                columns))}))))
 
+(defprotocol ColumnView
+  "Optional presentation of a native column for Clojure collection access."
+  (column-view [ds column-name column-data]))
+
+(extend-protocol ColumnView
+  Object
+  (column-view [_ _ column-data] column-data))
+
 (deftype StratumDataset
          [ds-name-field                          ; String
           ^:volatile-mutable columns-field       ; {col-kw {:type :source :index ...}}
@@ -796,7 +804,20 @@
   ;; ========================================================================
 
   clojure.lang.Seqable
-  (seq [_] (seq columns-field))
+  (seq [this]
+    (seq (map (fn [[k col]] (clojure.lang.MapEntry. k (column-view this k col)))
+              columns-field)))
+
+  java.lang.Iterable
+  (iterator [this] (clojure.lang.SeqIterator. (.seq this)))
+
+  clojure.lang.IFn
+  (invoke [this k] (.invoke this k nil))
+  (invoke [this k not-found]
+    (if-let [col (get columns-field k)]
+      (column-view this k col)
+      not-found))
+  (applyTo [this args] (clojure.lang.AFn/applyToHelper this args))
 
   clojure.lang.IPersistentCollection
   (count [_] (count columns-field))
@@ -813,7 +834,7 @@
   clojure.lang.ILookup
   (valAt [this k]
     (.valAt this k nil))
-  (valAt [_ k not-found]
+  (valAt [this k not-found]
     (case k
       :name ds-name-field
       :columns columns-field
@@ -822,7 +843,7 @@
       :metadata ds-metadata-field
       :commit-info commit-info-field
       :transient? (some? edit)
-      not-found))
+      (.invoke this k not-found)))
 
   clojure.lang.IPersistentMap
   (assoc [this k v]
@@ -878,9 +899,9 @@
   (containsKey [_ k]
     (contains? columns-field k))
 
-  (entryAt [_ k]
+  (entryAt [this k]
     (when-let [col-data (get columns-field k)]
-      (clojure.lang.MapEntry. k col-data)))
+      (clojure.lang.MapEntry. k (column-view this k col-data))))
 
   clojure.lang.IEditableCollection
   (asTransient [this]
@@ -1089,8 +1110,8 @@
    axes' columns with `:temporal-unit`. Called from both `make-dataset`
    (first construction) and `load` (restore from storage), so the
    `:temporal-unit` tag is always present when downstream consumers
-   read a bitemporal dataset. Metadata is the source of truth since
-   per-column commit payloads don't persist `:temporal-unit`."
+   read a bitemporal dataset, including snapshots written before column
+   commits carried `:temporal-unit`."
   [cols metadata]
   (let [bt (:bitemporal metadata)
         v  (:valid bt)
@@ -1641,11 +1662,10 @@
 
    ;; Normalize all columns via encode-column
    ;; This handles: arrays, indices, pre-encoded maps, string dict-encoding
-   (let [cols (into {}
-                    (map (fn [[k v]]
-                           (let [col-name (if (keyword? k) k (keyword k))]
-                             [col-name (column/encode-column v)])))
-                    col-map)
+   (let [cols (apply array-map
+                     (mapcat (fn [[k v]]
+                               [(if (keyword? k) k (keyword k)) (column/encode-column v)])
+                             col-map))
 
          ;; Apply :bitemporal metadata config: stamp :temporal-unit on the
          ;; window columns of every configured axis (:valid, :system), and
@@ -1655,26 +1675,13 @@
          ;; Infer schema from normalized columns
          sch (infer-schema cols)
 
-         ;; Extract row count from first column
-         ;; Handle both array-backed and index-backed columns
-         first-col (first (vals cols))
-         rc (if (:data first-col)
-              ;; Array-backed: get array length
-              (let [arr (:data first-col)]
-                (if (instance? (Class/forName "[D") arr)
-                  (alength ^doubles arr)
-                  (alength ^longs arr)))
-              ;; Index-backed: get index length
-              (idx/idx-length (:index first-col)))
+         column-length (fn [{:keys [data index]}]
+                         (if data (java.lang.reflect.Array/getLength data) (idx/idx-length index)))
+         rc (column-length (val (first cols)))
 
          ;; Validate all columns have same length
          _ (doseq [[col-name col-data] cols]
-             (let [col-len (if (:data col-data)
-                             (let [arr (:data col-data)]
-                               (if (instance? (Class/forName "[D") arr)
-                                 (alength ^doubles arr)
-                                 (alength ^longs arr)))
-                             (idx/idx-length (:index col-data)))]
+             (let [col-len (column-length col-data)]
                (when-not (= col-len rc)
                  (throw (ex-info "All columns must have same length"
                                  {:expected rc
@@ -1764,7 +1771,7 @@
                          (if (= :index (:source col-data))
                            [col-name col-data]
                            ;; Array-backed → create index
-                           (let [{:keys [type data dict dict-type]} col-data
+                           (let [{:keys [type data]} col-data
                                  arr data
                                  n (if (instance? (Class/forName "[D") arr)
                                      (alength ^doubles arr)
@@ -1773,9 +1780,9 @@
                                                              (if (= type :float64)
                                                                (seq ^doubles arr)
                                                                (seq ^longs arr)))
-                                 col-entry (cond-> {:type type :source :index :index new-idx}
-                                             dict (assoc :dict dict)
-                                             dict-type (assoc :dict-type dict-type))]
+                                 col-entry (-> col-data
+                                               (dissoc :data :validity)
+                                               (assoc :source :index :index new-idx))]
                              [col-name col-entry]))))
                   cols)
             commit-info (:commit-info ds)]
@@ -1815,7 +1822,9 @@
                                :type (:type col-data)}
                         (:dict col-data)
                         (assoc :dict (vec (:dict col-data))
-                               :dict-type (:dict-type col-data)))]))
+                               :dict-type (:dict-type col-data))
+                        (:temporal-unit col-data)
+                        (assoc :temporal-unit (:temporal-unit col-data)))]))
               synced-columns)
         parent-commit (get-in ds [:commit-info :id])
         parents (if parent-commit #{parent-commit} #{})
@@ -1906,6 +1915,8 @@
                        [col-name (cond-> {:type (:type col-info)
                                           :source :index
                                           :index restored-idx}
+                                   (:temporal-unit col-info)
+                                   (assoc :temporal-unit (:temporal-unit col-info))
                                    ;; Restore dict for string-encoded columns
                                    ;; + rebuild the bigram/alpha masks used
                                    ;; by `query/predicate.clj`'s LIKE/ILIKE
@@ -1925,11 +1936,7 @@
                                                   :dict-alpha-masks (ColumnOpsString/buildDictAlphaMasks dict-arr)
                                                   :dict-bigram-masks (ColumnOpsString/buildDictBigramMasks dict-arr)))))]))
                    columns))
-        ;; Re-stamp :temporal-unit on the configured axes' window
-        ;; columns from the round-tripped metadata. The per-column
-        ;; commit payload does not persist :temporal-unit, so the
-        ;; source of truth is :metadata. Same logic as make-dataset,
-        ;; applied on restore.
+        ;; Restore temporal tags on axes in older snapshots as well.
         restored-columns (apply-bitemporal-config restored-columns metadata)
         commit-info {:id commit-id :branch (when-not (uuid? branch-or-commit) branch-or-commit)}]
 

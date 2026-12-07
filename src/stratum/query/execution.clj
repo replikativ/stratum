@@ -888,8 +888,9 @@
         n-matched (if match-indices (count match-indices) length)]
     (if columnar?
       ;; Columnar output: return arrays directly (avoids N map allocations)
-      (let [result (transient {:n-rows n-matched})]
-        (doseq [sel select-items]
+      (persistent!
+       (reduce
+        (fn [result sel]
           (let [k (:name sel)]
             (if (contains? sel :literal)
               ;; Literal value — fill constant array
@@ -906,7 +907,7 @@
                       (java.util.Arrays/fill ^"[Ljava.lang.String;" out (str lit))
                       (assoc! result k out)))))
               (if-let [ref (:ref sel)]
-                (let [src-col (get columns ref)
+                (let [src-col (get mat-cols ref)
                       src-data (if (map? src-col) (:data src-col) src-col)]
                   (if match-indices
                     ;; Scatter-gather filtered rows
@@ -954,7 +955,8 @@
                     (let [ii (int (if match-indices (nth match-indices i) i))]
                       (aset out i (double (gb/eval-agg-expr (:expr sel) col-arrays ii)))))
                   (assoc! result k out))))))
-        (persistent! result))
+        (transient {:n-rows n-matched})
+        select-items))
       ;; Row-oriented output (original path)
       (let [indices (or match-indices (range length))]
         (mapv (fn [i]

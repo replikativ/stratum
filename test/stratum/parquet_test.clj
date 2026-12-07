@@ -6,6 +6,8 @@
             [stratum.dataset :as dataset]
             [stratum.index :as idx]
             [stratum.query :as q]
+            [stratum.tablecloth]
+            [tech.v3.dataset :as tds]
             [konserve.store :as kstore]
             [clojure.java.io :as io])
   (:import [org.apache.parquet.hadoop.example ExampleParquetWriter GroupWriteSupport]
@@ -393,8 +395,56 @@
                              :agg [[:count]]})]
           (is (= 10 (long (:count (first not-null)))))
           (is (= 10 (long (:count (first is-null)))))
-          (is (= 10 (long (:count (first dbl-null))))))
+          (is (= 10 (long (:count (first dbl-null)))))
+          (is (= (mapv #(get % "maybe_long") rows) (vec (tds/column ds :maybe_long))))
+          (is (= (mapv #(get % "maybe_dbl") rows) (vec (tds/column ds :maybe_dbl)))))
         (finally (.delete path))))))
+
+(deftest parquet-bridge-detects-sentinels-in-required-columns-test
+  (let [path (temp-parquet "bridge-sentinels")
+        schema "message trades { required double x; required int64 y; }"]
+    (try
+      (write-parquet! path schema [{"x" 0.5 "y" 3} {"x" Double/NaN "y" Long/MIN_VALUE}])
+      (let [source (parquet/parquet-dataset (.getAbsolutePath path))]
+        (try
+          (is (= [0.5 nil] (vec (tds/column source :x))))
+          (is (= [3 nil] (vec (tds/column source :y))))
+          (finally (parquet/close-parquet-dataset! source))))
+      (finally (.delete path)))))
+
+(deftest parquet-bridge-row-readers-decode-on-access-test
+  (let [path (temp-parquet "bridge-row-readers")
+        decode-var #'parquet/decode-row-group-numeric
+        decode @decode-var
+        decoded-groups (atom [])]
+    (try
+      (write-parquet! path "message rows { required int64 x; optional double y; }"
+                      (map (fn [i] {"x" (if (= i 1) Long/MIN_VALUE i)
+                                    "y" (when (pos? i) (double i))})
+                           (range 4096)))
+      (let [source (parquet/parquet-dataset (.getAbsolutePath path))]
+        (try
+          (is (< 1 (count (dataset/chunk-stats source :x))))
+          (with-redefs-fn {decode-var (fn [reader group col spec length lifeline]
+                                       (swap! decoded-groups conj group)
+                                       (decode reader group col spec length lifeline))}
+            (fn []
+              (let [rows (tds/mapseq-reader source)
+                    rowvecs (tds/value-reader source {:copying? false})
+                    first-row (nth rowvecs 0)]
+                (is (empty? @decoded-groups))
+                (is (= 0 (nth first-row 0)))
+                (is (= [0] @decoded-groups))
+                (is (= {:x 0} (nth rows 0)))
+                (is (= {:y 1.0} (nth rows 1)))
+                (is (= [0 0] @decoded-groups))
+                (is (= {:x 4095 :y 4095.0} (nth rows 4095)))
+                (let [[x-group y-group :as groups] (subvec @decoded-groups 2)]
+                  (is (= 2 (count groups)))
+                  (is (= x-group y-group))
+                  (is (pos? x-group))))))
+          (finally (parquet/close-parquet-dataset! source))))
+      (finally (.delete path)))))
 
 (deftest parquet-dataset-null-string-test
   (testing "NULL string values round-trip via parquet-dataset (bulk-decode
@@ -420,6 +470,7 @@
           ;; 10 of 30 have tag (i % 3 == 0); 20 are NULL.
           (is (= 10 (long (:count (first not-null)))))
           (is (= 20 (long (:count (first is-null)))))
+          (is (= (mapv #(get % "tag") rows) (vec (tds/column ds :tag))))
           ;; Distinct values seen: v0, v3, v1, v4, v2 (cycling i mod 5
           ;; over i ∈ {0,3,6,9,12,15,18,21,24,27}), plus the NULL row.
           (let [vals (set (mapv :tag distinct-tags))]

@@ -2,7 +2,10 @@
   "Tests for tablecloth integration via protocol extensions on StratumDataset"
   (:require [clojure.test :refer [deftest testing is]]
             [stratum.dataset :as dataset]
-            [stratum.tablecloth]  ;; Load protocol extensions
+            [stratum.tablecloth :as interop]
+            [konserve.memory :refer [new-mem-store]]
+            [tablecloth.api :as tc]
+            [tech.v3.datatype :as dtype]
             [stratum.csv :as csv]
             [stratum.index :as idx]
             [stratum.query :as q]
@@ -250,6 +253,37 @@
           (is (vector? row0))
           (is (= 2 (count row0))))))))
 
+(deftest row-readers-match-the-concrete-wrapper-test
+  (let [source (dataset/make-dataset
+                (array-map
+                 :asset ["B" nil ""]
+                 :date {:type :int64 :temporal-unit :micros
+                        :data (long-array [-1 Long/MIN_VALUE 1372])}
+                 :count (idx/index-from-seq :int64 [(inc Long/MIN_VALUE) Long/MIN_VALUE 3])
+                 :price {:type :float64 :data (double-array [1.5 2.5 3.5])
+                         :validity (long-array [2r101])}
+                 :bound {:type :int64 :data (long-array [Long/MIN_VALUE 0 Long/MAX_VALUE])
+                         :temporal-unit :micros :axis-kw :valid}
+                 :bits {:type :int64 :data (long-array [Long/MIN_VALUE 0 1])
+                        :no-sentinel-null? true}
+                 :raw {:type :float64 :data (double-array [1.5 2.5 3.5])
+                       :temporal-unit :custom}))
+        wrapped (interop/->tech-dataset source)]
+    (doseq [options [{} {:nil-missing? true} {:copying? false}
+                     {:copying? false :nil-missing? true}]]
+      (let [rows (ds/mapseq-reader source options)
+            rowvecs (ds/value-reader source options)
+            first-row (nth rowvecs 0)]
+        (is (= (mapv #(into {} %) (ds/mapseq-reader wrapped options))
+               (mapv #(into {} %) rows)))
+        (is (= (mapv vec (ds/value-reader wrapped options))
+               (mapv vec rowvecs)))
+        (is (= (mapv vec (subvec (vec (ds/value-reader wrapped options)) 1))
+               (mapv vec (dtype/sub-buffer rowvecs 1 2))))
+        (is (= (get options :copying? true) (vector? first-row)))
+        (is (= "B" (nth first-row 0)))
+        (is (= (boolean (:nil-missing? options)) (contains? (nth rows 1) :asset)))))))
+
 (deftest stratum-dataset-missing-values-test
   (testing "StratumDataset PMissing protocol with NaN and Long.MIN_VALUE sentinels"
     (let [ds (dataset/make-dataset
@@ -416,3 +450,100 @@
         (is (= 3 (:count (get by-category "A"))))
         (is (= 45.0 (:sum (get by-category "B"))))
         (is (= 2 (:count (get by-category "B"))))))))
+
+(deftest warehouse-tablecloth-interop-test
+  (let [prices (double-array [1 2 3 4])
+        timestamp (java.time.Instant/parse "1969-12-31T23:59:59.999999Z")
+        input (dataset/make-dataset
+               (array-map :date {:type :int64 :data (long-array [-1 0 1 Long/MIN_VALUE])
+                                 :temporal-unit :micros}
+                          :asset ["B" "A" "B" nil]
+                          :close prices
+                          :empty [nil nil nil nil]))
+        store (new-mem-store (atom {}) {:sync? true})
+        indexed (dataset/ensure-indexed input)
+        restored (dataset/load store (dataset/generation-id (dataset/seal-generation! indexed store)))]
+    (is (identical? prices (ds-proto/column-buffer (tc/column (interop/->tech-dataset input) :close))))
+    (doseq [data [input indexed restored]]
+      (is (tc/dataset? data))
+      (is (= #{:date :asset :close :empty} (set (tc/column-names data))))
+      (is (= ["B" "A" "B" nil] (vec (tc/column data :asset))))
+      (is (= :packed-instant (dtype/elemwise-datatype (:date data))))
+      (is (= timestamp (nth (:date (tc/first data)) 0)))
+      (is (= timestamp (:date (first (tc/rows data :as-maps)))))
+      (is (= "B" (:asset (first (tc/rows data :as-maps)))))
+      (is (= [:close :asset :date] (vec (tc/column-names
+                                        (tc/select-columns data [:close :asset :date])))))
+      (is (= [:asset-name] (vec (tc/column-names (tc/select-columns data {:asset :asset-name})))))
+      (is (= 0 (tc/column-count (tc/select-columns data []))))
+      (is (= ["B" nil "A"] (vec (:asset (tc/select-rows data [2 3 1])))))
+      (is (= ["A" "B" "B"] (vec (:asset (tc/order-by (tc/select-rows data [0 1 2]) :asset)))))
+      (is (= 4 (tc/row-count (tc/info data))))
+      (is (= [nil nil nil nil] (vec (:empty data))))
+      (let [joined (tc/concat data (interop/->tech-dataset data))]
+        (is (= 8 (tc/row-count joined)))
+        (is (= (vec (:date data)) (vec (take 4 (:date joined)))))
+        (is (= ["B" "A" "B" nil "B" "A" "B" nil] (vec (:asset joined))))
+        (is (= (repeat 8 nil) (seq (:empty joined))))))
+    (is (= [nil nil] (vec (:empty (csv/from-maps [{:empty nil} {:empty nil}])))))))
+
+(deftest temporal-readers-preserve-open-bounds-and-wide-epoch-days-test
+  (let [store (new-mem-store (atom {}) {:sync? true})]
+    (doseq [unit [:days :seconds]]
+      (let [source (dataset/make-dataset
+                    {:start (long-array [Long/MIN_VALUE 1])
+                     :end (long-array [0 Long/MAX_VALUE])}
+                    {:metadata {:bitemporal {:valid {:from-col :start :to-col :end :unit unit}}}})
+            indexed (dataset/ensure-indexed source)
+            restored (dataset/load store (dataset/generation-id (dataset/seal-generation! indexed store)))]
+        (doseq [data [source indexed restored]]
+          (is (= [Long/MIN_VALUE 1] (vec (tc/column data :start))))
+          (is (= [0 Long/MAX_VALUE] (vec (tc/column data :end))))
+          (is (zero? (.getCardinality ^org.roaringbitmap.RoaringBitmap (ds-proto/missing data))))))))
+  (let [wide-day (inc (long Integer/MAX_VALUE))
+        data (dataset/make-dataset {:date {:type :int64 :temporal-unit :days
+                                          :data (long-array [wide-day Long/MIN_VALUE])}})]
+    (is (= [(java.time.LocalDate/ofEpochDay wide-day) nil] (vec (tc/column data :date))))))
+
+(deftest tech-dataset-roundtrip-keeps-missing-strings-test
+  (let [data (dataset/make-dataset {:asset [nil "" "A"]})]
+    (is (= [{:asset nil} {:asset ""} {:asset "A"}]
+           (q/q {:from (interop/->tech-dataset data) :select [:asset]})))))
+
+(deftest indexed-bridge-checks-exact-null-sentinels-test
+  (let [value (inc Long/MIN_VALUE)
+        editable (-> (dataset/make-dataset {:x (long-array 0)})
+                     dataset/ensure-indexed
+                     transient
+                     (dataset/append! {:x value}))]
+    (is (= [value] (vec (tc/column editable :x))))
+    (is (= [value] (vec (tc/column (persistent! editable) :x))))
+    (let [index (idx/index-from-seq :int64 [value Long/MIN_VALUE])
+          ds (dataset/make-dataset {:x (idx/idx-delete index 0)})]
+      (is (= [nil] (vec (tc/column ds :x)))))))
+
+(deftest reserved-names-remain-accessible-as-columns-test
+  (let [data (dataset/make-dataset {:name ["column value"] :columns [10]}
+                                   {:name "dataset name"})]
+    (is (= "dataset name" (:name data)))
+    (is (= ["column value"] (vec (ds/column data :name))))
+    (is (= [10] (vec (ds/column data :columns))))))
+
+(deftest bridge-missing-rows-follow-the-materialized-array-test
+  (let [index (idx/index-from-seq :int64 [Long/MIN_VALUE 1])
+        source (dataset/make-dataset
+                {:x {:type :int64 :source :index :index index :data (long-array [2 Long/MIN_VALUE])}})
+        col (ds/column source :x)]
+    (is (= [2 nil] (vec col)))
+    (is (= [1] (vec (.toArray ^org.roaringbitmap.RoaringBitmap (ds-proto/missing col)))))
+    (is (= [2 nil] (vec (ds/column (ds/select-rows source [0 1]) :x))))))
+
+(deftest packed-instants-roundtrip-as-epoch-values-test
+  (doseq [[unit datatype] [[:micros :packed-instant] [:millis :packed-milli-instant]]]
+    (let [source (dataset/make-dataset
+                  {:date {:type :int64 :temporal-unit unit :data (long-array [-1 1372 Long/MIN_VALUE])}})
+          wrapped (interop/->tech-dataset source)]
+      (is (= datatype (dtype/elemwise-datatype (ds/column wrapped :date))))
+      (is (= unit (:temporal-unit (dataset/column wrapped :date))))
+      (is (= [{:date -1} {:date 1372} {:date nil}]
+             (q/q {:from wrapped :select [:date]}))))))

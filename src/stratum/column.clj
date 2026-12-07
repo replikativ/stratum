@@ -295,21 +295,23 @@
      (let [dt (index/idx-datatype col-val)]
        {:type dt :source :index :index col-val})
 
-    ;; Collection of strings (e.g., vector) — convert to String[] then dict-encode
-     (and (sequential? col-val)
-          (string? (first col-val)))
-     (encode-column (into-array String col-val))
+    ;; Infer the type from the first present value. An all-missing column
+    ;; gets a string dictionary with no entries.
+     (sequential? col-val)
+     (let [sample (first (remove nil? col-val))]
+       (cond
+         (or (nil? sample) (string? sample))
+         (encode-column (into-array String col-val))
 
-    ;; Collection of numbers — infer type and convert to array
-     (and (sequential? col-val)
-          (number? (first col-val)))
-     (let [first-val (first col-val)]
-       (if (or (instance? Double first-val)
-               (instance? Float first-val))
-        ;; Floating point - convert to double[]
-         {:type :float64 :data (double-array col-val)}
-        ;; Integer - convert to long[]
-         {:type :int64 :data (long-array col-val)}))
+         (or (instance? Double sample) (instance? Float sample))
+         (encode-column (double-array (map #(if (nil? %) Double/NaN %) col-val)))
+
+         (number? sample)
+         (encode-column (long-array (map #(if (nil? %) Long/MIN_VALUE %) col-val)))
+
+         :else
+         (throw (ex-info "Cannot detect column type for sequence"
+                         {:element-type (type sample)}))))
 
      :else
      (throw (ex-info (str "Cannot detect column type for: " (type col-val))

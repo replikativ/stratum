@@ -779,7 +779,6 @@
   ^stratum.stats.ChunkStats [^Statistics s ^long n-values spec]
   (let [datatype (:datatype spec)
         null-count (.getNumNulls s)
-        nominal-count (- n-values null-count)
         scale (long (or (:stats-scale spec) 1))
         divide (long (or (:stats-divide spec) 1))
         ;; INT96 stats: BinaryStatistics whose .genericGetMin returns
@@ -812,7 +811,8 @@
 
           :else
           [Double/NaN Double/NaN])]
-    (stats/->ChunkStats nominal-count 0.0 0.0 mn mx null-count)))
+    ;; PSS uses :count as its row-position weight, including NULL slots.
+    (stats/->ChunkStats n-values 0.0 0.0 mn mx null-count)))
 
 (defn- string-rg-min-max
   "Compute min/max global-dict-id appearing in the row-group `rg-idx`

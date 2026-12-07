@@ -320,19 +320,23 @@ offending column or param.
 
 ## Clojure Data Science Integration
 
-Stratum datasets work directly with [tablecloth](https://github.com/scicloj/tablecloth) and [tech.ml.dataset](https://github.com/techascent/tech.ml.dataset):
+`stratum.tablecloth` is Stratum's optional bridge to [tech.ml.dataset](https://github.com/techascent/tech.ml.dataset) and [Tablecloth](https://github.com/scicloj/tablecloth). Add `techascent/tech.ml.dataset` to your application's dependencies to use the bridge directly. Add `scicloj/tablecloth` if you also use `tablecloth.api`.
 
 ```clojure
-(require '[stratum.tablecloth])  ;; Load protocol extensions
-(require '[tablecloth.api :as tc])
+(require '[stratum.api :as st]
+         '[stratum.tablecloth :as interop]
+         '[tech.v3.dataset :as tds])
 
 (def ds (st/make-dataset {:x (double-array [1 2 3])
                           :y (double-array [4 5 6])}))
 
-(tc/info ds)                    ;; Works directly
-(tc/select-columns ds [:x])     ;; Returns StratumDataset
-(tc/row-count ds)               ;; No conversion needed
+(tds/column ds :x)             ;; Access a column directly
+(interop/->tech-dataset ds)    ;; Wrap as a tech.ml.dataset when an API needs one
 ```
+
+The wrapper shares Stratum's arrays and indices. It decodes dictionary strings and columns tagged with `:temporal-unit` on read. For example, an int64 column tagged `:temporal-unit :micros` is exposed as `:packed-instant`. Bitemporal axes expose raw epoch values so they can represent open bounds. Creating the wrapper builds tech.ml.dataset's missing-value bitmaps, which may read cold index chunks or decode lazy Parquet row groups. Direct row readers such as `(tds/mapseq-reader ds)` check for missing values as rows are accessed.
+
+With Tablecloth, the same namespace also enables calls such as `(tc/info ds)` and `(tc/select-columns ds [:x])` on the Stratum dataset directly.
 
 Bidirectional support: query `tech.ml.dataset` datasets directly with the Stratum engine (zero-copy when array-backed). Datasets implement `IEditableCollection`, `ITransientCollection`, `IPersistentCollection`, and `ILookup`.
 

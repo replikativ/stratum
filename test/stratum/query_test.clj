@@ -4717,3 +4717,11 @@
       (is (== 50.5 (:av result)))
       (is (== 50.5 (:md result)))
       (is (== 100.0 (:mx result))))))
+
+(deftest wide-columnar-projection-from-index-test
+  (let [names (mapv #(keyword (str "c" %)) (range 8))
+        cols (zipmap names (repeat (index/index-from-seq :int64 [1 2 3])))
+        result (q/q {:from cols :select names :where [[:> :c0 1]] :result :columns})]
+    (is (= (conj (set names) :n-rows) (set (keys result))))
+    (is (= 2 (:n-rows result)))
+    (is (every? #(= [2 3] (vec (get result %))) names))))
