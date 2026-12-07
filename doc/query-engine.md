@@ -368,6 +368,22 @@ By default, results are returned as sequences of maps. The `:result :columns` op
 
 For high-cardinality group-by (millions of groups), columnar output is 15x faster because it skips per-row map creation.
 
+### Scan selections and ordered projections
+
+For a direct primitive projection over one scan, Stratum can keep an `int[]` of selected offsets within each source chunk. It applies supported comparisons, NULL checks, and dictionary string `IN` predicates to those offsets. A chunk with no matches skips payload decoding and gathering. A full-chunk match lets the projection copy a contiguous range. Stratum resolves index entries up front to check their alignment, which can still load blocks from a cold store. Indexed columns with different chunk boundaries and queries with unsupported predicates or expressions use the general executor. [Stratum selection projection](../src/stratum/query/projection.clj)
+
+`ORDER BY` on projected primitive columns sorts a stable permutation of the compacted columns. String keys compare dictionary ranks in lexical order, and numeric keys preserve the int64/double distinction. Clojure row maps are assembled after ordering and any applicable limit or offset. `:result :columns` gathers arrays in sorted order and preserves the existing representation of dictionary columns as codes. [Stratum sort and gather kernels](../src-java/stratum/internal/ProjectionOps.java)
+
+When this fused path runs, `EXPLAIN ANALYZE` records the time at the consuming projection, sort, or limit node. The scan and filter children remain visible in the plan tree with their estimates.
+
+#### DuckDB v1.5.3 source comparison
+
+- **Scan and filtering.** DuckDB's `RowGroup::Scan` checks row-group and segment statistics, then scans filter columns first in batches of up to 2,048 rows. It shrinks the selection vector after each filter, skips projected columns when no rows survive, and passes the surviving positions to `ColumnData::Select`. The latter can select inside a compressed segment when the compression implementation supports it. Stratum reuses its existing chunk statistics and applies primitive selections after reading the predicate chunks. Its payload gathers operate on decoded arrays. [DuckDB row-group scan](https://github.com/duckdb/duckdb/blob/v1.5.3/src/storage/table/row_group.cpp#L604-L733) · [DuckDB column selection](https://github.com/duckdb/duckdb/blob/v1.5.3/src/storage/table/column_data.cpp#L358-L383)
+- **Intermediate results.** DuckDB's `DataChunk::Slice` applies one selection across several vectors. `Vector::Slice` can retain a child vector and a shared selection as a dictionary view. Slicing an existing dictionary composes the selections. These views remain usable by later operators. Stratum's selection is local to this scan and projection path. It gathers the selected payload into compact arrays at the end of that phase. [DuckDB chunk slicing](https://github.com/duckdb/duckdb/blob/v1.5.3/src/common/types/data_chunk.cpp#L302-L323) · [DuckDB vector slicing](https://github.com/duckdb/duckdb/blob/v1.5.3/src/common/types/vector.cpp#L230-L272)
+- **Ordering and delivery.** DuckDB's `PhysicalOrder` passes batches to `Sort::Sink`, which evaluates normalized keys and references the projected payload. `SortedRun::Sink` stores keys and payload separately and records their association. DuckDB can merge sorted runs in parallel and spill. Its materialized result collector takes batches again, so a client can fetch values without the engine creating Clojure-style maps. Stratum currently sorts one in-memory permutation over typed arrays for this path. Its existing bounded top-N operator still handles eligible limited queries. [DuckDB sort sink](https://github.com/duckdb/duckdb/blob/v1.5.3/src/common/sort/sort.cpp#L268-L289) · [DuckDB sorted run](https://github.com/duckdb/duckdb/blob/v1.5.3/src/common/sort/sorted_run.cpp#L203-L213) · [DuckDB result collector](https://github.com/duckdb/duckdb/blob/v1.5.3/src/execution/operator/helper/physical_materialized_collector.cpp#L27-L39)
+
+DuckDB's sorting code uses encoded rows internally where that suits sorting. Its scan, sort input, and result interfaces carry batches, so this intermediate representation avoids the cost of constructing one application-level map per row before order is known. Stratum's new path moves that application-level allocation to result delivery. [Wide-read benchmark](benchmarks.md#wide-ordered-reads) · [DuckDB sort design](https://duckdb.org/2025/09/24/sorting-again)
+
 ## EXPLAIN
 
 ```clojure

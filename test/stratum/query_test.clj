@@ -3,6 +3,9 @@
   (:require [clojure.test :refer [deftest testing is]]
             [stratum.query :as q]
             [stratum.column]
+            [stratum.dataset :as dataset]
+            [stratum.query.group-by :as gb]
+            [stratum.query.projection :as projection]
             [stratum.query.simd-primitive :as simd]
             [stratum.index :as index]
             [stratum.chunk :as chunk]
@@ -4725,3 +4728,50 @@
     (is (= (conj (set names) :n-rows) (set (keys result))))
     (is (= 2 (:n-rows result)))
     (is (every? #(= [2 3] (vec (get result %))) names))))
+
+(deftest ordered-primitive-projection-test
+  (let [first-id 9007199254740992
+        data (dataset/make-dataset
+              {:asset ["Z" "A" "A" "A" nil "Z"]
+               :id (long-array [first-id (inc first-id) first-id first-id 1 2])
+               :value (double-array [1.0 -0.0 0.0 Double/NaN 5.0 6.0])})
+        query {:select [[:as :asset :label] :id :value]
+               :where [[:in :asset "A" "Z"]]
+               :order [[:label :asc] [:id :asc] [:value :desc]]}
+        indexed (dataset/ensure-indexed data)]
+    (doseq [table [data indexed]]
+      (let [query (assoc query :from table)
+            expected (binding [projection/*enabled* false] (q/q query))
+            ordered (q/q query)
+            projected (q/q (assoc query :result :columns))]
+        (is (= expected ordered))
+        (is (= [first-id first-id (inc first-id) 2 first-id] (mapv :id ordered)))
+        (is (= {:n-rows 5 :label [1 1 1 0 0]
+                :id (mapv :id ordered)}
+               (-> projected (dissoc :value) (update :label vec) (update :id vec))))
+        (is (= (mapv :value ordered)
+               (mapv #(when-not (Double/isNaN %) %) (:value projected))))
+        (is (= (subvec (vec expected) 1 3)
+               (q/q (assoc query :limit 2 :offset 1))))
+        (is (= (mapv :id (subvec (vec expected) 1 3))
+               (vec (:id (q/q (assoc query :limit 2 :offset 1 :result :columns))))))
+        (is (= {:n-rows 0 :label [] :id [] :value []}
+               (reduce-kv (fn [out k v] (assoc out k (if (= k :n-rows) v (vec v))))
+                          {} (q/q (assoc query :where [[:in :asset "missing"]] :result :columns)))))))))
+
+(deftest selection-skips-unselected-payload-chunks-test
+  (let [key (index/index-from-seq :int64 [0 0 1 1] {:chunk-size 2})
+        payload (index/index-from-seq :int64 [10 11 12 13] {:chunk-size 2})
+        skipped (first (gb/collect-chunk-entries payload))
+        chunk-array gb/chunk-array
+        query {:from {:key key :payload payload}
+               :select [:payload] :where [[:= :key 1]]}]
+    (with-redefs [gb/chunk-array (fn [entry]
+                                 (when (identical? skipped entry)
+                                   (throw (ex-info "Read payload from an empty selection" {})))
+                                 (chunk-array entry))]
+      (is (= [{:payload 12} {:payload 13}] (q/q query))))
+    (testing "unaligned chunks use the general executor"
+      (is (= [{:payload 12} {:payload 13}]
+             (q/q (assoc-in query [:from :payload]
+                            (index/index-from-seq :int64 [10 11 12 13] {:chunk-size 3}))))))))

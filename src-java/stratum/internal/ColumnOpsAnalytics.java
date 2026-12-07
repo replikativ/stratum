@@ -1137,14 +1137,27 @@ public final class ColumnOpsAnalytics {
     }
 
     private static void sortRange(int[] indices, int lo, int hi,
-                                   Object[] orderKeys, boolean[] orderDirs) {
+                                  Object[] orderKeys, boolean[] orderDirs) {
+        sortRange(indices, lo, hi, (a, b) -> compareMulti(orderKeys, orderDirs, a, b));
+    }
+
+    /** Stable permutation of row positions, with no boxed sort indices. */
+    public static int[] stableArgSort(int length, java.util.function.IntBinaryOperator compare) {
+        int[] indices = new int[length];
+        for (int i = 0; i < length; i++) indices[i] = i;
+        sortRange(indices, 0, length, compare);
+        return indices;
+    }
+
+    private static void sortRange(int[] indices, int lo, int hi,
+                                  java.util.function.IntBinaryOperator compare) {
         int len = hi - lo;
         if (len <= 64) {
             for (int i = lo + 1; i < hi; i++) {
                 int key = indices[i];
                 int j = i - 1;
                 while (j >= lo) {
-                    int cmp = compareMulti(orderKeys, orderDirs, key, indices[j]);
+                    int cmp = compare.applyAsInt(key, indices[j]);
                     if (cmp >= 0) break;
                     indices[j + 1] = indices[j];
                     j--;
@@ -1154,20 +1167,20 @@ public final class ColumnOpsAnalytics {
         } else {
             int[] aux = new int[len];
             System.arraycopy(indices, lo, aux, 0, len);
-            mergeSort(aux, 0, len, indices, lo, orderKeys, orderDirs);
+            mergeSort(aux, 0, len, indices, lo, compare);
         }
     }
 
     private static void mergeSort(int[] src, int srcLo, int len,
                                    int[] dst, int dstLo,
-                                   Object[] orderKeys, boolean[] orderDirs) {
+                                   java.util.function.IntBinaryOperator compare) {
         if (len <= 64) {
             System.arraycopy(src, srcLo, dst, dstLo, len);
             for (int i = dstLo + 1; i < dstLo + len; i++) {
                 int key = dst[i];
                 int j = i - 1;
                 while (j >= dstLo) {
-                    int cmp = compareMulti(orderKeys, orderDirs, key, dst[j]);
+                    int cmp = compare.applyAsInt(key, dst[j]);
                     if (cmp >= 0) break;
                     dst[j + 1] = dst[j];
                     j--;
@@ -1177,17 +1190,17 @@ public final class ColumnOpsAnalytics {
             return;
         }
         int half = len >>> 1;
-        mergeSort(dst, dstLo, half, src, srcLo, orderKeys, orderDirs);
-        mergeSort(dst, dstLo + half, len - half, src, srcLo + half, orderKeys, orderDirs);
-        merge(src, srcLo, srcLo + half, srcLo + len, dst, dstLo, orderKeys, orderDirs);
+        mergeSort(dst, dstLo, half, src, srcLo, compare);
+        mergeSort(dst, dstLo + half, len - half, src, srcLo + half, compare);
+        merge(src, srcLo, srcLo + half, srcLo + len, dst, dstLo, compare);
     }
 
     private static void merge(int[] src, int lo, int mid, int hi,
                                int[] dst, int dstLo,
-                               Object[] orderKeys, boolean[] orderDirs) {
+                               java.util.function.IntBinaryOperator compare) {
         int i = lo, j = mid, k = dstLo;
         while (i < mid && j < hi) {
-            if (compareMulti(orderKeys, orderDirs, src[i], src[j]) <= 0) {
+            if (compare.applyAsInt(src[i], src[j]) <= 0) {
                 dst[k++] = src[i++];
             } else {
                 dst[k++] = src[j++];

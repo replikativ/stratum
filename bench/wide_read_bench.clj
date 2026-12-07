@@ -1,11 +1,12 @@
 (ns wide-read-bench
-  "Quanta-shaped read benchmark. Run with clojure -M:wide-read [rows-per-asset] [runs]."
+  "Quanta-shaped read benchmark. Run with clojure -M:wide-read [rows-per-asset] [runs] [legacy]."
   (:require [clojure.pprint :refer [print-table]]
             [clojure.string :as str]
             [stratum.api :as st]
             [stratum.dataset :as dataset]
             [stratum.query.columns :as columns]
             [stratum.query.postprocess :as post]
+            [stratum.query.projection :as projection]
             [stratum.sql :as sql])
   (:import [com.sun.management ThreadMXBean]
            [java.lang.management ManagementFactory]
@@ -99,6 +100,7 @@
   [f]
   (let [materialize columns/materialize-columns
         sort-rows post/apply-order
+        sort-positions projection/order-permutation
         timings (volatile! {:materialize-ms 0.0 :sort-ms 0.0})
         timed (fn [k f args]
                 (let [start (System/nanoTime)
@@ -106,7 +108,8 @@
                   (vswap! timings update k + (/ (- (System/nanoTime) start) 1e6))
                   value))]
     (with-redefs [columns/materialize-columns (fn [& args] (timed :materialize-ms materialize args))
-                  post/apply-order (fn [& args] (timed :sort-ms sort-rows args))]
+                  post/apply-order (fn [& args] (timed :sort-ms sort-rows args))
+                  projection/order-permutation (fn [& args] (timed :sort-ms sort-positions args))]
       (f)
       @timings)))
 
@@ -152,18 +155,22 @@
                 result (.executeQuery statement (str "EXPLAIN ANALYZE " ordered))]
       (when (.next result) (println "DuckDB plan:\n" (.getString result (int 2)))))))
 
-(defn -main [& [rows-per-asset runs]]
+(defn -main [& [rows-per-asset runs mode]]
   (let [dates (parse-long (or rows-per-asset "5260"))
         runs (parse-long (or runs "9"))]
     (when-not (and (pos-int? dates) (pos-int? runs))
       (throw (IllegalArgumentException. "Supply positive rows-per-asset and run counts.")))
-    (let [table (make-table dates)
-          middle (quot dates 2)]
-      (Class/forName "org.duckdb.DuckDBDriver")
-      (with-open [connection (DriverManager/getConnection "jdbc:duckdb:")]
-        (create-duck-table! connection dates)
-        (println "DuckDB" (.getDatabaseProductVersion (.getMetaData connection))
-                 "at one thread;" (dataset/row-count table) "indexed rows")
-        (bench-window connection table 0 (dec dates) runs)
-        (when (> dates 32)
-          (bench-window connection table middle (min (dec dates) (+ middle 31)) runs))))))
+    (when-not (contains? #{nil "legacy"} mode)
+      (throw (IllegalArgumentException. "The optional comparison mode is legacy.")))
+    (binding [projection/*enabled* (nil? mode)]
+      (let [table (make-table dates)
+            middle (quot dates 2)]
+        (Class/forName "org.duckdb.DuckDBDriver")
+        (with-open [connection (DriverManager/getConnection "jdbc:duckdb:")]
+          (create-duck-table! connection dates)
+          (println "DuckDB" (.getDatabaseProductVersion (.getMetaData connection))
+                   "at one thread;" (dataset/row-count table) "indexed rows")
+          (println "Stratum projection:" (if projection/*enabled* "selection enabled" "legacy"))
+          (bench-window connection table 0 (dec dates) runs)
+          (when (> dates 32)
+            (bench-window connection table middle (min (dec dates) (+ middle 31)) runs)))))))

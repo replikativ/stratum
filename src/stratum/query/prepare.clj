@@ -34,6 +34,7 @@
   (:require [stratum.query.normalization :as norm]
             [stratum.query.expression :as expr]
             [stratum.query.predicate :as pred]
+            [stratum.query.projection :as projection]
             [stratum.query.execution :as x]
             [stratum.iforest :as iforest]))
 
@@ -294,7 +295,7 @@
    filter applies after the join, when the joined columns are in
    scope, so the executor's per-filter `prepare-preds` runs them
    at filter time instead. Predicates are still normalized."
-  [{:keys [where agg group select join]} columns length]
+  [{:keys [where agg group select join defer-scan-filters?]} columns length]
   (let [has-join? (boolean (seq join))
         ;; Recognize the `[:as expr alias]` shape on `:group` and rewrite
         ;; into the canonical `{:expr expr :as alias}` marker map so the
@@ -321,7 +322,9 @@
         preds            (if has-join?
                            preds
                            (resolve-dict-equality preds columns))
-        [preds columns] (if has-join?
+        [preds columns] (if (or has-join?
+                                (and defer-scan-filters?
+                                     (projection/supports-predicates? columns preds)))
                           [preds columns]
                           (compile-non-simd-preds-to-mask preds columns length))
         ;; Pass 5a — string-producing exprs in :group / aggs :expr.
