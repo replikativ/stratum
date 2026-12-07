@@ -265,7 +265,9 @@
                  :bound {:type :int64 :data (long-array [Long/MIN_VALUE 0 Long/MAX_VALUE])
                          :temporal-unit :micros :axis-kw :valid}
                  :bits {:type :int64 :data (long-array [Long/MIN_VALUE 0 1])
-                        :no-sentinel-null? true}))
+                        :no-sentinel-null? true}
+                 :raw {:type :float64 :data (double-array [1.5 2.5 3.5])
+                       :temporal-unit :custom}))
         wrapped (interop/->tech-dataset source)]
     (doseq [options [{} {:nil-missing? true} {:copying? false}
                      {:copying? false :nil-missing? true}]]

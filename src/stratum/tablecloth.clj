@@ -244,8 +244,7 @@
     :millis (Instant/ofEpochMilli v)
     :days (LocalDate/ofEpochDay v)
     :seconds (Instant/ofEpochSecond v)
-    :nanos (Instant/ofEpochSecond (quot v 1000000000) (rem v 1000000000))
-    v))
+    :nanos (Instant/ofEpochSecond (quot v 1000000000) (rem v 1000000000))))
 
 (defn- dictionary-value [dict ^long code]
   (if (instance? List dict)
@@ -356,7 +355,7 @@
       dict (fn [^long row]
              (when-some [code (.invokePrim read-cell row)]
                (dictionary-value dict code)))
-      (and temporal-unit (not axis-kw))
+      (and (not axis-kw) (#{:micros :millis :days :seconds :nanos} temporal-unit))
       (fn [^long row]
         (when-some [value (.invokePrim read-cell row)]
           (decode-epoch temporal-unit value)))
