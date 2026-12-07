@@ -334,7 +334,7 @@ offending column or param.
 (interop/->tech-dataset ds)    ;; Wrap as a tech.ml.dataset when an API needs one
 ```
 
-The wrapper shares Stratum's arrays and indices. It decodes dictionary strings and columns tagged with `:temporal-unit` on read. For example, an int64 column tagged `:temporal-unit :micros` is exposed as `:packed-instant`. Bitemporal axes expose raw epoch values so they can represent open bounds.
+The wrapper shares Stratum's arrays and indices. It decodes dictionary strings and columns tagged with `:temporal-unit` on read. For example, an int64 column tagged `:temporal-unit :micros` is exposed as `:packed-instant`. Bitemporal axes expose raw epoch values so they can represent open bounds. Creating a wrapper or a row reader builds tech.ml.dataset's missing-value bitmaps, which may read cold index chunks or decode lazy Parquet row groups.
 
 With Tablecloth, the same namespace also enables calls such as `(tc/info ds)` and `(tc/select-columns ds [:x])` on the Stratum dataset directly.
 

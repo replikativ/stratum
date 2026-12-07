@@ -497,3 +497,22 @@
     (is (= "dataset name" (:name data)))
     (is (= ["column value"] (vec (ds/column data :name))))
     (is (= [10] (vec (ds/column data :columns))))))
+
+(deftest bridge-missing-rows-follow-the-materialized-array-test
+  (let [index (idx/index-from-seq :int64 [Long/MIN_VALUE 1])
+        source (dataset/make-dataset
+                {:x {:type :int64 :source :index :index index :data (long-array [2 Long/MIN_VALUE])}})
+        col (ds/column source :x)]
+    (is (= [2 nil] (vec col)))
+    (is (= [1] (vec (.toArray ^org.roaringbitmap.RoaringBitmap (ds-proto/missing col)))))
+    (is (= [2 nil] (vec (ds/column (ds/select-rows source [0 1]) :x))))))
+
+(deftest packed-instants-roundtrip-as-epoch-values-test
+  (doseq [[unit datatype] [[:micros :packed-instant] [:millis :packed-milli-instant]]]
+    (let [source (dataset/make-dataset
+                  {:date {:type :int64 :temporal-unit unit :data (long-array [-1 1372 Long/MIN_VALUE])}})
+          wrapped (interop/->tech-dataset source)]
+      (is (= datatype (dtype/elemwise-datatype (ds/column wrapped :date))))
+      (is (= unit (:temporal-unit (dataset/column wrapped :date))))
+      (is (= [{:date -1} {:date 1372} {:date nil}]
+             (q/q {:from wrapped :select [:date]}))))))

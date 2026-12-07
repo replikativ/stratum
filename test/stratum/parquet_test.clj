@@ -400,6 +400,18 @@
           (is (= (mapv #(get % "maybe_dbl") rows) (vec (tds/column ds :maybe_dbl)))))
         (finally (.delete path))))))
 
+(deftest parquet-bridge-detects-sentinels-in-required-columns-test
+  (let [path (temp-parquet "bridge-sentinels")
+        schema "message trades { required double x; required int64 y; }"]
+    (try
+      (write-parquet! path schema [{"x" 0.5 "y" 3} {"x" Double/NaN "y" Long/MIN_VALUE}])
+      (let [source (parquet/parquet-dataset (.getAbsolutePath path))]
+        (try
+          (is (= [0.5 nil] (vec (tds/column source :x))))
+          (is (= [3 nil] (vec (tds/column source :y))))
+          (finally (parquet/close-parquet-dataset! source))))
+      (finally (.delete path)))))
+
 (deftest parquet-dataset-null-string-test
   (testing "NULL string values round-trip via parquet-dataset (bulk-decode
             path must not run on nullable columns — would corrupt with

@@ -86,8 +86,17 @@
    Returns: {:type :int64|:float64 :data array}"
   [^Column col]
   (let [data (.data col)
-        dtype (dtype-proto/elemwise-datatype col)]
+        dtype (dtype-proto/elemwise-datatype col)
+        packed-unit ({:packed-instant :micros :packed-milli-instant :millis} dtype)]
     (cond
+      packed-unit
+      (let [^Buffer reader (dtype/->reader data)
+            ^RoaringBitmap missing (ds-proto/missing col)
+            values (long-array (.lsize reader))]
+        (dotimes [i (alength values)]
+          (aset values i (if (.contains missing i) Long/MIN_VALUE (.readLong reader i))))
+        (assoc (column/encode-column values) :temporal-unit packed-unit))
+
       ;; Zero-copy path: Column backed by double array
       (instance? (Class/forName "[D") data)
       {:type :float64 :data data}
@@ -197,7 +206,7 @@
       axis-kw
       nil
 
-      index
+      (and index (nil? data))
       (let [parquet? (= :parquet (:source (meta index)))]
         (loop [entries (seq (pss/slice (idx/idx-tree index) nil nil)) offset 0]
           (when-let [^ChunkEntry entry (first entries)]
@@ -205,9 +214,8 @@
                   n (long (chunk/chunk-length col-chunk))
                   null-count (:null-count (.stats entry))]
               (cond
-                ;; Known footer counts avoid decoding all-valid or all-null
-                ;; row groups. Heap chunk stats can round integer sentinels.
-                (and parquet? (= null-count 0)) nil
+                ;; A footer with zero physical nulls may still contain a
+                ;; Stratum sentinel. All-null row groups can skip decoding.
                 (and parquet? (= null-count n)) (.add missing (long offset) (+ offset n))
                 :else (let [bits (if (chunk/col-transient? col-chunk)
                                    (chunk/scan-validity (chunk/chunk-data col-chunk) type n)
