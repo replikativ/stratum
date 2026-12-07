@@ -4,6 +4,7 @@
             [stratum.query :as q]
             [stratum.column]
             [stratum.dataset :as dataset]
+            [stratum.query.columns :as columns]
             [stratum.query.group-by :as gb]
             [stratum.query.projection :as projection]
             [stratum.query.simd-primitive :as simd]
@@ -4775,3 +4776,33 @@
       (is (= [{:payload 12} {:payload 13}]
              (q/q (assoc-in query [:from :payload]
                             (index/index-from-seq :int64 [10 11 12 13] {:chunk-size 3}))))))))
+
+(deftest selection-respects-materialized-data-in-mixed-scans-test
+  (let [key-index (index/index-from-seq :int64 [0 1] {:chunk-size 2})
+        payload (index/index-from-seq :int64 [10 20] {:chunk-size 2})
+        query {:from {:key {:type :int64 :source :index :data (long-array [1 0]) :index key-index}
+                      :payload payload}
+               :select [:key :payload] :where [[:= :key 1]]}]
+    (is (= [{:key 1 :payload 10}] (q/q query)))
+    (is (= (binding [projection/*enabled* false] (q/q query)) (q/q query)))))
+
+(deftest selective-order-compares-labels-without-ranking-a-large-dictionary-test
+  (let [labels (into-array String (concat ["Zulu" "Alpha"] (map str (range 1000))))
+        data {:asset {:type :int64 :data (long-array [0 1]) :dict labels :dict-type :string}}
+        query {:from data :select [:asset] :order [[:asset :asc]]}]
+    (with-redefs-fn {#'projection/dictionary-ranks
+                    (fn [_] (throw (ex-info "Ranked unused dictionary entries" {})))}
+      #(do
+         (is (= [{:asset "Alpha"} {:asset "Zulu"}] (q/q query)))
+         (is (= [{:asset "Alpha"}] (q/q (assoc query :where [[:in :asset "Alpha"]]))))
+         (is (empty? (q/q (assoc query :where [[:in :asset "Other"]]))))))))
+
+(deftest selection-checks-input-budget-before-loading-index-chunks-test
+  (let [query {:from {:x (index/index-from-seq :int64 [2 1])}
+               :select [:x] :order [[:x :asc]]}]
+    (with-redefs [columns/check-memory-budget!
+                  (fn [_] (throw (ex-info "Index input budget exceeded" {})))
+                  gb/collect-chunk-entries
+                  (fn [_] (throw (ex-info "Loaded index before checking its size" {})))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Index input budget exceeded"
+                            (q/q query))))))

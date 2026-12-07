@@ -1,6 +1,7 @@
 package stratum.internal;
 
 import java.util.BitSet;
+import java.util.List;
 
 /** Selection and gather kernels for primitive scan projections. */
 public final class ProjectionOps {
@@ -77,12 +78,17 @@ public final class ProjectionOps {
         }
     }
 
-    private static int compareKey(Object key, int[] ranks, int i, int j) {
+    private static int compareKey(Object key, Object dictionaryOrder, int i, int j) {
         if (key instanceof long[] values) {
             long a = values[i], b = values[j];
-            if (a == Long.MIN_VALUE) return b == Long.MIN_VALUE ? 0 : 1;
+            if (a == b) return 0;
+            if (a == Long.MIN_VALUE) return 1;
             if (b == Long.MIN_VALUE) return -1;
-            return ranks == null ? Long.compare(a, b) : Integer.compare(ranks[(int) a], ranks[(int) b]);
+            if (dictionaryOrder == null) return Long.compare(a, b);
+            if (dictionaryOrder instanceof int[] ranks) return Integer.compare(ranks[(int) a], ranks[(int) b]);
+            if (dictionaryOrder instanceof String[] labels) return labels[(int) a].compareTo(labels[(int) b]);
+            List<?> labels = (List<?>) dictionaryOrder;
+            return ((String) labels.get((int) a)).compareTo((String) labels.get((int) b));
         }
         double[] values = (double[]) key;
         double a = values[i], b = values[j];
@@ -90,10 +96,10 @@ public final class ProjectionOps {
         return Double.compare(a, b); // NaN, the NULL sentinel, sorts last in ASC.
     }
 
-    public static int[] sort(Object[] keys, int[][] ranks, boolean[] descending, int length) {
+    public static int[] sort(Object[] keys, Object[] dictionaryOrder, boolean[] descending, int length) {
         return ColumnOpsAnalytics.stableArgSort(length, (i, j) -> {
             for (int k = 0; k < keys.length; k++) {
-                int comparison = compareKey(keys[k], ranks[k], i, j);
+                int comparison = compareKey(keys[k], dictionaryOrder[k], i, j);
                 if (comparison != 0) return descending[k] ? -comparison : comparison;
             }
             return 0;

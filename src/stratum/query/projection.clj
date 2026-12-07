@@ -4,6 +4,7 @@
    the compacted columns by a permutation of their row positions."
   (:require [stratum.chunk :as chunk]
             [stratum.index :as idx]
+            [stratum.query.columns :as cols]
             [stratum.query.execution :as x]
             [stratum.query.group-by :as gb])
   (:import [clojure.lang PersistentArrayMap]
@@ -65,8 +66,10 @@
     {:lengths (mapv #(min idx/DEFAULT_CHUNK_SIZE (- length %))
                     (range 0 length idx/DEFAULT_CHUNK_SIZE))}
 
-    (every? :index (vals columns))
-    (let [entries (into {}
+    (every? #(and (:index %) (not (:data %))) (vals columns))
+    (let [_ (binding [cols/*query-column-refs* nil]
+              (cols/check-memory-budget! columns))
+          entries (into {}
                         (map (fn [[k col]] [k (gb/collect-chunk-entries (:index col))]))
                         columns)
           chunk-lengths (fn [chunks] (mapv #(chunk/chunk-length (.chunk ^ChunkEntry %)) chunks))
@@ -131,10 +134,15 @@
 (defn order-permutation
   "Stable order of the row positions in a compacted projection."
   ^ints [columns order size]
-  (when (seq order)
+  (when (and (seq order) (> (long size) 1))
     (let [keys (mapv (comp columns first) order)]
       (ProjectionOps/sort (object-array (map :data keys))
-                          (into-array (Class/forName "[I") (map (comp dictionary-ranks :dict) keys))
+                          (object-array (map (fn [{:keys [dict]}]
+                                               (when dict
+                                                 (if (<= (count dict) size)
+                                                   (dictionary-ranks dict)
+                                                   dict)))
+                                             keys))
                           (boolean-array (map #(= :desc (second %)) order))
                           size))))
 
@@ -205,9 +213,9 @@
                   _ (check-payload-budget! size (count names) (seq order) columnar?)
                   columns (into {} (map (fn [name] [name (gather-column sources entries name selections size)]))
                                 names)
-                  permutation (order-permutation columns order size)
                   lo (min size (max 0 (long (or offset 0))))
-                  hi (if limit (+ lo (min (- size lo) (max 0 (long limit)))) size)]
+                  hi (if limit (+ lo (min (- size lo) (max 0 (long limit)))) size)
+                  permutation (when (< lo hi) (order-permutation columns order size))]
               (if columnar?
                 (result-columns items columns permutation lo hi size)
                 (result-rows items columns permutation lo hi)))))))))
