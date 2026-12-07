@@ -19,25 +19,6 @@ Run `clojure -M:wide-read 5260 9 legacy` to disable the selection projection for
 
 The ordered row path allocated 75 MiB on the calling JVM thread for the full window and 2 MiB for the selective window, down from 499 MiB and 139 MiB. The selection path compacts primitive payload columns after filtering, orders a permutation, and constructs row maps at the output boundary. The count path is outside this projection change. [Execution path and DuckDB source comparison](query-engine.md#scan-selections-and-ordered-projections)
 
-### Legacy profile
-
-One local run on an i7-8700K with OpenJDK 27 and DuckDB 1.5.3 produced the following medians of nine warm runs. The selective window matched 1,600 of the same 263,000 source rows.
-
-| Path | Full window | Selective window |
-|---|---:|---:|
-| Stratum ordered row maps | 581 ms | 117 ms |
-| Stratum unordered row maps | 536 ms | 114 ms |
-| Stratum ordered row maps with the redundant all-assets `IN` removed | 441 ms | 68 ms |
-| Stratum unordered column arrays | 264 ms | 106 ms |
-| DuckDB ordered execution through JDBC without fetching | 29 ms | 2.5 ms |
-| DuckDB ordered row maps through JDBC | 154 ms | 3.2 ms |
-
-On the full window, the Stratum row sort took 41 ms and the index-copy phase inside projection took about 2 ms. A separate JFR profile attributed 63% of main-thread execution samples to the projection and selection loop outside scalar predicate evaluation, 22% to scalar predicates, and 7% to sorting. The ordered Stratum path allocated about 499 MiB on the calling JVM thread, compared with 103 MiB for DuckDB to return equivalent JVM row maps.
-
-The selective window still allocated about 139 MiB on Stratum's calling thread. Scalar predicates and filter preparation accounted for 78% of main-thread samples, and the plan reported no zone pruning for this fixture. The heap copies measured inside projection were only about 2 ms. This separates the cost of touching and filtering the input from the cost of copying the index arrays.
-
-Stratum's [projection path](../src/stratum/query/execution.clj) materializes referenced columns, tests each source row, collects matching positions, and builds a persistent map for each emitted row in row mode. `ORDER BY` sorts those maps. DuckDB's [row-group scan](https://github.com/duckdb/duckdb/blob/v1.5.3/src/storage/table/row_group.cpp) applies pushed filters to vector batches and uses their selection vector to fetch projected values. Its optimizer rewrites a large constant [`IN` list](https://github.com/duckdb/duckdb/blob/v1.5.3/src/optimizer/in_clause_rewriter.cpp) into a mark join for this plan, and its [sort](https://duckdb.org/2025/09/24/sorting-again) normalizes keys and processes native batches. The benchmark suggests investigating the filter-to-projection path and how long results can remain in primitive columns before changing the sort algorithm.
-
 ## Methodology
 
 - **Warmup**: 5 iterations (10M) / 2 iterations (100M) before measurement
