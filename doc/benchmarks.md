@@ -2,6 +2,29 @@
 
 Performance comparison of Stratum vs DuckDB across standard analytical benchmarks. Primary results on an 8-core Intel Lunar Lake laptop (10M rows), with partial 100M-row results from a 20-core AMD EPYC server.
 
+## Wide ordered reads
+
+Run `clojure -M:wide-read` after compiling Java with `clojure -T:build compile-java`. The benchmark compares eight-column market-bar reads on 263,000 indexed rows against DuckDB 1.5.3 with one thread. It checks result equality and measures both a full window and a selective date window. Use `clojure -M:wide-read 1000 5` to set rows per asset and the number of measured runs.
+
+The benchmark separates Stratum's index materialization and row sort from total execution. DuckDB reports JDBC execution without fetching and execution with all eight columns copied into Clojure row maps. `heap-mib` counts allocations on the benchmark's JVM thread, so DuckDB's native memory and worker allocations are outside that measurement. Both plans are printed for inspection.
+
+One local run on an i7-8700K with OpenJDK 27 and DuckDB 1.5.3 produced the following medians of nine warm runs. The selective window matched 1,600 of the same 263,000 source rows.
+
+| Path | Full window | Selective window |
+|---|---:|---:|
+| Stratum ordered row maps | 581 ms | 117 ms |
+| Stratum unordered row maps | 536 ms | 114 ms |
+| Stratum ordered row maps with the redundant all-assets `IN` removed | 441 ms | 68 ms |
+| Stratum unordered column arrays | 264 ms | 106 ms |
+| DuckDB ordered execution through JDBC without fetching | 29 ms | 2.5 ms |
+| DuckDB ordered row maps through JDBC | 154 ms | 3.2 ms |
+
+On the full window, the Stratum row sort took 41 ms and the index-copy phase inside projection took about 2 ms. A separate JFR profile attributed 63% of main-thread execution samples to the projection and selection loop outside scalar predicate evaluation, 22% to scalar predicates, and 7% to sorting. The ordered Stratum path allocated about 499 MiB on the calling JVM thread, compared with 103 MiB for DuckDB to return equivalent JVM row maps.
+
+The selective window still allocated about 139 MiB on Stratum's calling thread. Scalar predicates and filter preparation accounted for 78% of main-thread samples, and the plan reported no zone pruning for this fixture. The heap copies measured inside projection were only about 2 ms. This separates the cost of touching and filtering the input from the cost of copying the index arrays.
+
+Stratum's [projection path](../src/stratum/query/execution.clj) materializes referenced columns, tests each source row, collects matching positions, and builds a persistent map for each emitted row in row mode. `ORDER BY` sorts those maps. DuckDB's [row-group scan](https://github.com/duckdb/duckdb/blob/v1.5.3/src/storage/table/row_group.cpp) applies pushed filters to vector batches and uses their selection vector to fetch projected values. Its optimizer rewrites a large constant [`IN` list](https://github.com/duckdb/duckdb/blob/v1.5.3/src/optimizer/in_clause_rewriter.cpp) into a mark join for this plan, and its [sort](https://duckdb.org/2025/09/24/sorting-again) normalizes keys and processes native batches. The benchmark suggests investigating the filter-to-projection path and how long results can remain in primitive columns before changing the sort algorithm.
+
 ## Methodology
 
 - **Warmup**: 5 iterations (10M) / 2 iterations (100M) before measurement
