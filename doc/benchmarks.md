@@ -17,7 +17,7 @@ Run `clojure -M:wide-read 5260 9 legacy` to disable the selection projection for
 | Ordered row maps | 538 ms | 88 ms | 117 ms | 6.1 ms |
 | Unordered column arrays | 237 ms | 4.6 ms | 110 ms | 2.0 ms |
 
-The ordered row path allocated 75 MiB on the calling JVM thread for the full window and 2 MiB for the selective window, down from 499 MiB and 139 MiB. The selection path compacts primitive payload columns after filtering, orders a permutation, and constructs row maps at the output boundary. The count path is outside this projection change. [Execution path and DuckDB source comparison](query-engine.md#scan-selections-and-ordered-projections)
+The ordered row path allocated 75 MiB on the calling JVM thread for the full window and 2 MiB for the selective window, down from 499 MiB and 139 MiB. The selection path compacts primitive payload columns after filtering, orders a permutation, and constructs row maps at the output boundary. The count path is outside this projection change. [Scan selections and ordered projections](query-engine.md#scan-selections-and-ordered-projections)
 
 ## Methodology
 
