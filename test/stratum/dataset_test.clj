@@ -1442,6 +1442,74 @@
         (is (= 1704067200000000 (:_valid_from r2)))
         (is (= Long/MAX_VALUE (:_valid_to r2)))))))
 
+(def ^:private axes
+  {:valid  {:from-col :_valid_from :to-col :_valid_to}
+   :system {:from-col :_system_from :to-col :_system_to}})
+
+(defn- windows-ds
+  "A dataset of `[eid salary dept from to]` rows on the given axes."
+  [axis-names rows]
+  (let [open (repeat (count rows) Long/MAX_VALUE)
+        longs (fn [xs] (index/index-from-seq :int64 xs))]
+    (dataset/ensure-indexed
+     (dataset/make-dataset
+      (cond-> {:eid (longs (map #(nth % 0) rows))
+               :salary (longs (map #(nth % 1) rows))
+               :dept (into-array String (map #(nth % 2) rows))
+               :_valid_from (longs (map #(nth % 3) rows))
+               :_valid_to (longs (map #(nth % 4) rows))}
+        (some #{:system} axis-names)
+        (assoc :_system_from (longs (map #(nth % 3) rows)) :_system_to (longs open)))
+      {:metadata {:bitemporal (select-keys axes axis-names)}}))))
+
+(defn- upsert-at-500 [ds write]
+  (let [ds (-> ds transient
+               (dataset/upsert! (assoc write :auto-split? true) {:valid-from 500 :system-from 900})
+               persistent!)]
+    (st/q {:from ds :select (vec (dataset/column-names ds))})))
+
+(deftest keyed-upsert-auto-split-writes-the-same-rows-as-the-predicate-form
+  (doseq [axis-names [[:valid] [:valid :system]]
+          [layout rows] {"open row before"        [[1 5 "eng" 100 Long/MAX_VALUE]]
+                         "open row after"         [[1 5 "eng" 600 Long/MAX_VALUE]]
+                         "closed row around"      [[1 5 "eng" 100 600]]
+                         "closed around and open" [[1 5 "eng" 100 600] [1 6 "eng" 600 Long/MAX_VALUE]]
+                         "two rows after"         [[1 5 "eng" 600 700] [1 6 "eng" 700 Long/MAX_VALUE]]
+                         "closed row before"      [[1 5 "eng" 100 200]]}]
+    (testing (str axis-names " " layout)
+      (let [ds (windows-ds axis-names (conj rows [2 9 "ops" 100 Long/MAX_VALUE]))
+            keyed (upsert-at-500 ds {:by :eid :rows {1 {:salary 7 :dept "new"}}})]
+        (is (= (frequencies (upsert-at-500 ds {:where [[:= :eid 1]] :set {:eid 1 :salary 7 :dept "new"}}))
+               (frequencies keyed)))
+        (is (= [[500 Long/MAX_VALUE]]
+               (map (juxt :_valid_from :_valid_to)
+                    (filter #(and (= [1 7 "new"] ((juxt :eid :salary :dept) %))
+                                  (= Long/MAX_VALUE (:_system_to % Long/MAX_VALUE)))
+                            keyed)))
+            "the new value is there, once")))))
+
+(deftest keyed-upsert-auto-split-treats-each-key-by-its-own-rows
+  (doseq [axis-names [[:valid] [:valid :system]]]
+    (testing (str axis-names)
+      (let [open Long/MAX_VALUE
+            ds (windows-ds axis-names [[1 1 "a" 100 open] [2 2 "b" 600 open] [3 3 "c" 100 600]])
+            current (fn [rows]
+                      (set (map (juxt :eid :salary :dept :_valid_from :_valid_to)
+                                (filter #(= open (:_system_to % open)) rows))))]
+        (is (= #{[1 1 "a" 100 500] [1 10 "a" 500 open]
+                 [2 20 "z" 500 open]
+                 [3 3 "c" 100 500] [3 30 "c" 500 open]
+                 [4 40 nil 500 open]}
+               (current (upsert-at-500 ds {:by :eid :rows {1 {:salary 10}
+                                                           2 {:salary 20 :dept "z"}
+                                                           3 {:salary 30}
+                                                           4 {:salary 40}}})))
+            "an omitted column comes from the row that was valid at that time")
+        (is (thrown-with-msg?
+             clojure.lang.ExceptionInfo #"requires values for all columns"
+             (upsert-at-500 ds {:by :eid :rows {2 {:salary 20}}}))
+            "no row was valid then to take :dept from, and dropping it silently would lose it")))))
+
 (deftest upsert!-tolerates-historical-rows-strictly-before-new-vf
   ;; Closed row entirely in the past (Nov-Jan), open row Jan-MAX,
   ;; new write Jul-2024. Only the open row's [Jan, MAX) is touched;
