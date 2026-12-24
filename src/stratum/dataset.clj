@@ -36,6 +36,7 @@
          upsert-matcher
          matcher-key
          unmatched-inserts
+         split-inserts
          dict-encode
          seal-generation-under-lock
          dataset-at-branch
@@ -524,7 +525,8 @@
             ;; case — no row matched at all — while the keyed form has one per
             ;; key that named no row, which is why `unmatched` is a set rather
             ;; than a boolean.
-              (doseq [[k row-set] (unmatched-inserts opts unmatched columns-field bt)]
+              (doseq [[k row-set] (concat (unmatched-inserts opts unmatched columns-field bt)
+                                          (split-inserts opts close-safe auto-truncate auto-drop bt))]
                 (append! this (assoc row-set (:by opts) k)
                          (assoc tx-meta :valid-from close-vt-val
                                 :system-from system-now)))
@@ -546,7 +548,8 @@
                   (append! this
                            (assoc merged-row vf-col close-vt-val)
                            tx-meta)))
-              (doseq [[k row-set] (unmatched-inserts opts unmatched columns-field bt)]
+              (doseq [[k row-set] (concat (unmatched-inserts opts unmatched columns-field bt)
+                                          (split-inserts opts close-safe auto-truncate auto-drop bt))]
                 (append! this (assoc row-set (:by opts) k)
                          (assoc tx-meta :valid-from close-vt-val)))
               (when (and (nil? (:by opts)) (empty? close-safe))
@@ -1440,6 +1443,27 @@
           no-values (zipmap (remove (set axis-cols) (keys columns)) (repeat nil))]
       (keep (fn [k] (when (.contains unmatched k) [k (merge no-values (get row-map k))]))
             (keys row-map)))))
+
+(defn- split-inserts
+  "The `[key set-map]` pairs of the keyed form whose rows auto-split only cut
+   short or dropped. Those rows do not carry the new values, as a `close-safe`
+   row does through its replacement, so the values need a row of their own.
+
+   A column the set-map omits comes from the row that was valid at the start of
+   the write, which is the one cut short. Without such a row it stays absent and
+   `append!` refuses the write: the key has a value for it, in a row that this
+   write drops."
+  [{:keys [by]} close-safe truncated dropped bitemporal]
+  (when by
+    (let [axis-cols (mapcat (juxt :from-col :to-col) (vals bitemporal))
+          key-of (fn [[_i row _set]] (get row by))
+          replaced (into #{} (map key-of) close-safe)
+          previous (into {} (map (fn [[_i row _set :as m]] [(key-of m) (apply dissoc row axis-cols)]))
+                         truncated)]
+      (->> (concat truncated dropped)
+           (into {} (map (fn [[_i _row row-set :as m]] [(key-of m) row-set])))
+           (remove (comp replaced key))
+           (map (fn [[k row-set]] [k (merge (get previous k) row-set)]))))))
 
 (defn- matcher-key
   "The key `match-fn` matched a row on, or nil for the predicate form. Used to
