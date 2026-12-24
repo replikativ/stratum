@@ -1686,6 +1686,69 @@
                                  rows))]
         (is (some? right))))))
 
+(defn- current-rows
+  "`[valid-from valid-to salary]` of the rows that are current in system time."
+  [ds]
+  (->> (bitemporal-rows ds)
+       (filter #(= Long/MAX_VALUE (:_system_to %)))
+       (map (juxt :_valid_from :_valid_to :salary))
+       sort))
+
+(deftest repeated-writes-leave-superseded-rows-alone
+  (testing "each write closes the one row that was current and open, and adds
+            two. Rows an earlier write closed in system time stay as they are"
+    (doseq [[label write] {"by predicate" (fn [ds salary tx-meta]
+                                            (dataset/upsert! ds {:where [[:= :eid 1]]
+                                                                 :set {:eid 1 :salary salary}} tx-meta))
+                           "by key"       (fn [ds salary tx-meta]
+                                            (dataset/upsert! ds {:by :eid :rows {1 {:salary salary}}} tx-meta))}]
+      (testing label
+        (let [ds (reduce (fn [ds i]
+                           (-> ds transient
+                               (write (+ 100 i) {:valid-from (* 1000000 (inc i)) :system-from (* 1000 (inc i))})
+                               persistent!))
+                         (bitemporal-ds [{:eid 1 :salary 100
+                                          :_valid_from 1000000 :_valid_to Long/MAX_VALUE
+                                          :_system_from 1000 :_system_to Long/MAX_VALUE}])
+                         (range 1 6))]
+          (is (= 11 (dataset/row-count ds)))
+          (is (= [[1000000 2000000 100] [2000000 3000000 101] [3000000 4000000 102]
+                  [4000000 5000000 103] [5000000 6000000 104] [6000000 Long/MAX_VALUE 105]]
+                 (current-rows ds)))
+          (testing "and an earlier system time still reads what it did"
+            (is (= [[1000000 2000000 100] [2000000 Long/MAX_VALUE 101]]
+                   (->> (bitemporal-rows ds)
+                        (filter #(and (<= (:_system_from %) 2500) (< 2500 (:_system_to %))))
+                        (map (juxt :_valid_from :_valid_to :salary))
+                        sort)))))))))
+
+(deftest a-retraction-leaves-superseded-rows-alone
+  (let [two (-> (bitemporal-ds [{:eid 1 :salary 100
+                                 :_valid_from 1000000 :_valid_to Long/MAX_VALUE
+                                 :_system_from 1000 :_system_to Long/MAX_VALUE}])
+                transient
+                (dataset/upsert! {:where [[:= :eid 1]] :set {:eid 1 :salary 110}}
+                                 {:valid-from 5000000 :system-from 2000})
+                persistent!)]
+    (testing "open window"
+      (is (= [[1000000 5000000 100] [5000000 7000000 110]]
+             (-> two transient
+                 (dataset/retract! {:where [[:= :eid 1]]} {:valid-from 7000000 :system-from 3000})
+                 persistent! current-rows))))
+    (testing "bounded window"
+      (is (= [[1000000 5000000 100] [5000000 6000000 110] [7000000 Long/MAX_VALUE 110]]
+             (-> two transient
+                 (dataset/retract! {:where [[:= :eid 1]]}
+                                   {:valid-from 6000000 :valid-to 7000000 :system-from 3000})
+                 persistent! current-rows))))
+    (testing "bounded update"
+      (is (= [[1000000 5000000 100] [5000000 6000000 110] [6000000 7000000 120]
+              [7000000 Long/MAX_VALUE 110]]
+             (-> two transient
+                 (dataset/bounded-update! {:where [[:= :eid 1]] :set {:salary 120}}
+                                          {:valid-from 6000000 :valid-to 7000000 :system-from 3000})
+                 persistent! current-rows))))))
+
 (deftest valid-only-upsert!-keeps-in-place-mutation
   ;; Regression: when no system axis is configured, the existing
   ;; in-place vt mutation behavior must be preserved (no extra
