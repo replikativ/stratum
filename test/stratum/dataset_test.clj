@@ -1,6 +1,7 @@
 (ns stratum.dataset-test
   "Tests for dataset persistence, lifecycle, and branch management."
   (:require [clojure.test :refer [deftest testing is]]
+            [stratum.api :as st]
             [stratum.dataset :as dataset]
             [stratum.index :as index]
             [stratum.storage :as storage]
@@ -1126,6 +1127,66 @@
     (is (= {1 111 9 999} by-eid)
         "the INSERT half applies per KEY — which is why unmatched is a set and
          not the predicate form's single did-anything-match flag")))
+
+(deftest keyed-upsert-inserts-a-row-that-names-only-some-columns
+  (testing "a column that the values of a key omit keeps its value in a row that
+            exists, and has none in a row that is inserted"
+    (let [open Long/MAX_VALUE
+          axes {:valid  {:from-col :_valid_from :to-col :_valid_to}
+                :system {:from-col :_system_from :to-col :_system_to}}
+          tx   {:valid-from 500 :system-from 500}]
+      (doseq [axis-names [[] [:valid] [:valid :system]]]
+        (testing (str "axes " axis-names)
+          (let [bitemporal (select-keys axes axis-names)
+                ds (dataset/ensure-indexed
+                    (dataset/make-dataset
+                     (into {:eid    (long-array [1])
+                            :salary (long-array [100])
+                            :rate   (double-array [1.5])
+                            :dept   (into-array String ["eng"])}
+                           (mapcat (fn [[_ {:keys [from-col to-col]}]]
+                                     [[from-col (long-array [100])] [to-col (long-array [open])]]))
+                           bitemporal)
+                     (when (seq bitemporal) {:metadata {:bitemporal bitemporal}})))
+                result (-> ds transient
+                           (dataset/upsert! {:by :eid :rows {1 {:salary 111}
+                                                             2 {:salary 200}
+                                                             3 {:rate 3.5 :dept "ops"}
+                                                             4 {}}}
+                                            tx)
+                           persistent!)
+                rows (st/q {:from result :select (vec (dataset/column-names result))})
+                current (filter (fn [row]
+                                  (every? (fn [[_ {:keys [to-col]}]] (= open (get row to-col))) bitemporal))
+                                rows)]
+            (is (= #{{:eid 1 :salary 111 :rate 1.5 :dept "eng"}
+                     {:eid 2 :salary 200 :rate nil :dept nil}
+                     {:eid 3 :salary nil :rate 3.5 :dept "ops"}
+                     {:eid 4 :salary nil :rate nil :dept nil}}
+                   (set (map #(select-keys % [:eid :salary :rate :dept]) current))))
+            (is (= 4 (count current)))
+            (doseq [[_ {:keys [from-col]}] bitemporal]
+              (is (= #{500} (set (map from-col current)))
+                  "the time columns are stamped, not empty"))
+            (is (= {:min 111.0 :count 2}
+                   (-> (st/q {:from result
+                              :agg [[:min :salary] [:count :salary]]
+                              :where (into [[:is-not-null :salary]]
+                                           (map (fn [[_ {:keys [to-col]}]] [:= to-col open]))
+                                           bitemporal)})
+                       first (select-keys [:min :count]) (update :min double)))
+                "an aggregate does not take the missing value for a number")))))))
+
+(deftest upsert!-by-predicate-does-not-insert-a-partial-row
+  (testing "the predicate does not say which row was missing, so a row without
+            the omitted columns might lack its key"
+    (let [ds (dataset/make-dataset
+              {:eid (index/index-from-seq :int64 [1])
+               :salary (index/index-from-seq :int64 [100])})]
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo #"requires values for all columns"
+           (-> ds transient
+               (dataset/upsert! {:where [[:= :eid 9]] :set {:salary 900}})))))))
 
 (deftest keyed-upsert-on-a-vt-dataset-closes-and-reopens-each-key
   (testing "the keyed form changes only row selection, so the SCD2 rules apply
