@@ -1731,3 +1731,19 @@
           vf-millis (quot (:_valid_from row) 1000)]
       (is (<= before-millis vf-millis after-millis)
           "valid-from millis should fall in [before, after] window"))))
+
+(deftest writes-do-not-copy-a-string-column-for-every-row
+  (let [copies (fn [n write!]
+                 (let [ds (dataset/ensure-indexed
+                           (dataset/make-dataset {:id (long-array (range n))
+                                                  :name (into-array String (map #(str "n" %) (range n)))}
+                                                 {:name "t"}))
+                       materialize index/idx-materialize-to-array
+                       calls (atom 0)]
+                   (with-redefs [index/idx-materialize-to-array (fn [idx] (swap! calls inc) (materialize idx))]
+                     (persistent! (write! (transient ds))))
+                   @calls))]
+    (doseq [[label write!] {"upsert!"  #(dataset/upsert! % {:where [[:= :id 3]] :set {:name "x"}})
+                            "retract!" #(dataset/retract! % {:where [[:= :id 3]]})}]
+      (testing label
+        (is (= (copies 10 write!) (copies 200 write!)))))))
