@@ -1451,8 +1451,9 @@
     (cond
       ;; Dict-encoded string column (data is long[] of codes)
       dict
-      (let [^longs arr (or data (idx/idx-materialize-to-array idx))
-            code (aget arr i)]
+      ;; One code, not the column as an array: rows are read one by one, and a
+      ;; copy of the column for each makes a write quadratic in the row count.
+      (let [code (long (if data (aget ^longs data i) (idx/idx-get-long idx i)))]
         (when-not (= code Long/MIN_VALUE)
           ;; The dict is a String[] as built, but a java.util.List once an
           ;; `append!` has grown it — a column written and then updated has the
