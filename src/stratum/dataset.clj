@@ -155,7 +155,9 @@
        neither           overwrite the matched row in place; there is no
                          window to close.
 
-     In every case a key (or predicate) that matched no row is appended.")
+     In every case a key (or predicate) that matched no row is appended.
+     A column that the values of such a key omit is nil in the new row. The
+     predicate form needs `:set` to name every column, the key included.")
 
   (retract! [this opts] [this opts tx-meta]
     "Remove the rows this names. Must be transient.
@@ -389,7 +391,7 @@
           ;; INSERT-where-nothing-matched, the same two cases the temporal paths
           ;; have: one per unmatched KEY, or — for the predicate form, which
           ;; cannot say which key was missing — one if nothing matched at all.
-          (doseq [[k row-set] (unmatched-inserts opts unmatched)]
+          (doseq [[k row-set] (unmatched-inserts opts unmatched columns-field bt)]
             (append! this (assoc row-set (:by opts) k)))
           (when (and (nil? (:by opts)) (not @matched?))
             (append! this (:set opts)))
@@ -522,7 +524,7 @@
             ;; case — no row matched at all — while the keyed form has one per
             ;; key that named no row, which is why `unmatched` is a set rather
             ;; than a boolean.
-              (doseq [[k row-set] (unmatched-inserts opts unmatched)]
+              (doseq [[k row-set] (unmatched-inserts opts unmatched columns-field bt)]
                 (append! this (assoc row-set (:by opts) k)
                          (assoc tx-meta :valid-from close-vt-val
                                 :system-from system-now)))
@@ -544,7 +546,7 @@
                   (append! this
                            (assoc merged-row vf-col close-vt-val)
                            tx-meta)))
-              (doseq [[k row-set] (unmatched-inserts opts unmatched)]
+              (doseq [[k row-set] (unmatched-inserts opts unmatched columns-field bt)]
                 (append! this (assoc row-set (:by opts) k)
                          (assoc tx-meta :valid-from close-vt-val)))
               (when (and (nil? (:by opts)) (empty? close-safe))
@@ -1427,11 +1429,16 @@
   "The `[key set-map]` pairs whose keys named no existing row, i.e. the INSERT
    half of upsert. Empty for the predicate form, which cannot say which of
    several keys was missing — it has only \"nothing matched\", handled by its
-   own branch at the call site."
-  [{:keys [by rows] :as opts} ^java.util.Set unmatched]
+   own branch at the call site.
+
+   A new row has no previous value to inherit, so a column its set-map omits is
+   nil. The axis columns stay absent: `append!` stamps those."
+  [{:keys [by rows] :as opts} ^java.util.Set unmatched columns bitemporal]
   (when by
-    (let [row-map (if (map? rows) rows (zipmap (:keys opts) (repeat nil)))]
-      (keep (fn [k] (when (.contains unmatched k) [k (or (get row-map k) {})]))
+    (let [row-map (if (map? rows) rows (zipmap (:keys opts) (repeat nil)))
+          axis-cols (mapcat (juxt :from-col :to-col) (vals bitemporal))
+          no-values (zipmap (remove (set axis-cols) (keys columns)) (repeat nil))]
+      (keep (fn [k] (when (.contains unmatched k) [k (merge no-values (get row-map k))]))
             (keys row-map)))))
 
 (defn- matcher-key
