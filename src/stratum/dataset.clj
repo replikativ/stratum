@@ -32,6 +32,7 @@
          apply-axis-config
          system-now-from-tx-meta
          replace-row-bitemporal!
+         matching-current-rows
          upsert-matcher
          matcher-key
          unmatched-inserts
@@ -362,7 +363,8 @@
           ;; ONE matcher for both input shapes — see `upsert-matcher`. Every
           ;; rule below it (classification, overlap handling, mutation order)
           ;; is therefore written once and cannot drift between them.
-          [match-fn unmatched] (upsert-matcher opts)]
+          [match-fn unmatched] (upsert-matcher opts)
+          match-fn (matching-current-rows match-fn system-cfg)]
       (if-not valid-cfg
         ;; ----- Current-state path (no temporal axis) -----
         ;;
@@ -559,7 +561,8 @@
           system-cfg (when (:system bt) (merge {:unit :micros} (:system bt)))
           ;; Same matcher as `upsert!` — `{:where <pred>}` or `{:by :eid :keys
           ;; [k ...]}`, the latter naming N rows in one pass instead of N.
-          [match-fn _unmatched] (upsert-matcher opts)]
+          [match-fn _unmatched] (upsert-matcher opts)
+          match-fn (matching-current-rows match-fn system-cfg)]
       (if-not valid-cfg
         ;; ----- Current-state path (no temporal axis) -----
         ;; No window to close, so a retraction physically removes the row. That
@@ -1405,6 +1408,21 @@
       :else
       (throw (ex-info "requires :where or :by" {:opts opts})))))
 
+(defn- matching-current-rows
+  "`match-fn`, but only for the rows that are current in system time.
+
+   A row whose system window is closed is what the table used to say. It is kept
+   for `AS OF` reads and is never written again. Its valid window still looks
+   open, so without this every write closed and replaced such rows once more:
+   the rows of a key doubled with each write, and each replacement was a current
+   row."
+  [match-fn {:keys [to-col] :as system-cfg}]
+  (if system-cfg
+    (fn [row]
+      (when (= Long/MAX_VALUE (get row to-col))
+        (match-fn row)))
+    match-fn))
+
 (defn- unmatched-inserts
   "The `[key set-map]` pairs whose keys named no existing row, i.e. the INSERT
    half of upsert. Empty for the predicate form, which cannot say which of
@@ -1581,6 +1599,7 @@
         _ (validate-period! (long new-vf) (long new-vt) :valid)
         cols-snap (columns ds)
         n (row-count ds)
+        match-fn (matching-current-rows #(eval-pred where %) (:system cfg))
         ;; Step 1: capture matching rows that overlap [new-vf, new-vt).
         ;; We materialize each row so we have its values AFTER retract!
         ;; shifts indices in step 2.
@@ -1588,7 +1607,7 @@
         (vec
          (for [i (range n)
                :let [row (materialize-row cols-snap i)]
-               :when (let [pred-ok? (eval-pred where row)
+               :when (let [pred-ok? (match-fn row)
                            row-vf  (long (get row vf-col))
                            row-vt  (long (get row vt-col))]
                        (and pred-ok?
