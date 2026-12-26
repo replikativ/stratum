@@ -104,7 +104,8 @@ Forking is O(1) via structural sharing:
 
 ;; Create store
 (def store (kstore/create-store {:backend :file :path "/tmp/stratum-data"
-                                  :id (java.util.UUID/randomUUID)}
+                                  :id (java.util.UUID/randomUUID)
+                                  :config {:encoding {:serializer :BoringSerializer}}}
                                  {:sync? true}))
 
 ;; Save to branch

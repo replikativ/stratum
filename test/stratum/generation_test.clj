@@ -1,6 +1,8 @@
 (ns stratum.generation-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
             [konserve.memory :refer [new-mem-store]]
+            [konserve.store :as ks]
             [stratum.dataset :as dataset]
             [stratum.index :as index]
             [stratum.storage :as storage]))
@@ -89,3 +91,37 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"generation ID must be a UUID"
                           (dataset/open-generation kv "main")))))
+
+(deftest a-generation-is-written-as-its-store-writes
+  (doseq [serializer [:FressianSerializer :BoringSerializer]]
+    (testing serializer
+      (let [path (str (java.nio.file.Files/createTempDirectory
+                       "stratum-serializer-"
+                       (make-array java.nio.file.attribute.FileAttribute 0)))
+            config {:backend :file :id (random-uuid) :path (str path "/store")
+                    :config {:encoding {:serializer serializer}}}
+            n 20000
+            kv (ks/create-store config {:sync? true})]
+        (try
+          (let [root (dataset/generation-id
+                      (dataset/seal-generation!
+                       (dataset/make-dataset
+                        {:eid   (index/index-from-seq :int64 (range n))
+                         :same  (index/index-from-seq :int64 (repeat n 7))
+                         :score (index/index-from-seq :float64 (map #(/ % 4.0) (range n)))}
+                        {:name "items"})
+                       kv))
+                _ (ks/release-store config kv {:sync? true})
+                again (ks/connect-store config {:sync? true})]
+            (try
+              (let [reopened (dataset/open-generation again root)
+                    column #(:index (dataset/column reopened %))]
+                (is (= n (dataset/row-count reopened)))
+                (is (== (/ (* n (dec n)) 2) (index/idx-sum (column :eid))))
+                (is (== (* 7 n) (index/idx-sum (column :same))))
+                (is (== 3086.25 (index/idx-get-double (column :score) 12345)))
+                (is (seq (storage/generation-reachable-keys again root))))
+              (finally (ks/release-store config again {:sync? true}))))
+          (finally
+            (doseq [f (reverse (file-seq (io/file path)))]
+              (io/delete-file f true))))))))

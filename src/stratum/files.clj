@@ -31,12 +31,14 @@
 
 (defn- open-file-store
   "Open (or create) a per-file konserve filestore at store-dir.
-   Uses store-exists? + connect-store / create-store for proper lifecycle."
+   Uses store-exists? + connect-store / create-store for proper lifecycle.
+   It writes CBOR; what an older Stratum wrote as Fressian is read as before."
   [^String store-dir]
   (.mkdirs (File. store-dir))
   (let [cfg {:backend :file
              :path    store-dir
-             :id      (java.util.UUID/nameUUIDFromBytes (.getBytes store-dir "UTF-8"))}]
+             :id      (java.util.UUID/nameUUIDFromBytes (.getBytes store-dir "UTF-8"))
+             :config  {:encoding {:serializer :BoringSerializer}}}]
     (if (kstore/store-exists? cfg {:sync? true})
       (kstore/connect-store cfg {:sync? true})
       (kstore/create-store  cfg {:sync? true}))))

@@ -169,7 +169,7 @@ An index can be in one of three modes:
 
 **Storage-backed** - After `idx-sync!`. The PSS tree nodes have been written to konserve and have UUID addresses. The CachedStorage LRU cache still holds all nodes in memory, so access patterns are identical to in-memory mode. Subsequent syncs are incremental: `pss/store` walks the tree and only writes nodes without addresses (dirty nodes from transient mutations).
 
-**Lazy-loaded** - After `restore-index-from-snapshot`. Only the root address is known - no data is loaded. When the query engine iterates chunks (via `pss/slice` or point lookup), each PSS node access triggers `IStorage.restore()` which loads the node from konserve, deserializes it via Fressian, and caches it in the LRU cache. This is the key property for billion-row scale: opening a dataset doesn't require loading all data upfront.
+**Lazy-loaded** - After `restore-index-from-snapshot`. Only the root address is known - no data is loaded. When the query engine iterates chunks (via `pss/slice` or point lookup), each PSS node access triggers `IStorage.restore()` which loads the node from konserve, deserializes it, and caches it in the LRU cache. This is the key property for billion-row scale: opening a dataset doesn't require loading all data upfront.
 
 ### Usage
 
@@ -211,10 +211,10 @@ An index can be in one of three modes:
 `CachedStorage` (in `cached_storage.clj`) implements the PSS `IStorage` protocol:
 
 - **store**: Assigns a UUID address to a PSS node, buffers write in `pending-writes`, caches in LRU
-- **restore**: Checks LRU cache first, then loads from konserve and deserializes via Fressian
+- **restore**: Checks LRU cache first, then loads from konserve and deserializes
 - **accessed**: Updates LRU cache hit for the address
 
-Fressian handlers serialize PSS nodes (Leaf, Branch), ChunkEntry records (with chunk data inline via `chunk-to-bytes`), and ChunkStats. The branching factor is 64, so each Leaf holds up to 64 ChunkEntries (~4MB serialized). At 1B rows this gives a 3-level tree (~1900 leaves, ~30 branches, 1 root).
+PSS nodes (Leaf, Branch), ChunkEntry records (with chunk data inline via `chunk-to-bytes`), and ChunkStats are written as CBOR or Fressian, by the serializer of the konserve store; each blob names the one that wrote it. The branching factor is 64, so each Leaf holds up to 64 ChunkEntries (~4MB serialized). At 1B rows this gives a 3-level tree (~1900 leaves, ~30 branches, 1 root).
 
 ### Addressing Modes
 

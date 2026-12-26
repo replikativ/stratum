@@ -5,14 +5,17 @@
    - Konserve backend for durable persistence
    - LRU cache for frequently accessed nodes
    - Content-addressed (merkle) or random UUID addressing
-   - Fressian serialization for PSS nodes and stratum domain types
+   - Fressian or CBOR serialization for PSS nodes and stratum domain types,
+     as the store is set up
 
    Following the datahike/proximum CachedStorage pattern."
-  (:require [clojure.core.async :as async]
+  (:require [boring.core :as boring]
+            [clojure.core.async :as async]
             [clojure.core.cache :as cache]
             [konserve.core :as k]
-            [konserve.serializers :refer [fressian-serializer]]
+            [konserve.serializers :refer [boring-serializer fressian-serializer]]
             [hasch.core :as hasch]
+            [org.replikativ.persistent-sorted-set.cbor :as pss-cbor]
             [org.replikativ.persistent-sorted-set.fressian :as pss-fress]
             [stratum.chunk :as chunk]
             [stratum.stats :as stats])
@@ -136,6 +139,25 @@
 ;; Fressian Handlers
 ;; ============================================================================
 
+(defn- stats->map [stats]
+  {:count (:count stats)
+   :sum (:sum stats)
+   :sum-sq (:sum-sq stats)
+   :min-val (:min-val stats)
+   :max-val (:max-val stats)
+   :null-count (:null-count stats)})
+
+(defn- map->stats [{:keys [count sum sum-sq min-val max-val null-count]}]
+  (stats/->ChunkStats count sum sum-sq min-val max-val (or null-count 0)))
+
+(defn- entry->map [entry]
+  {:chunk-id    (:chunk-id entry)
+   :chunk-bytes (chunk/chunk-to-bytes (:chunk entry) (:stats entry))
+   :chunk-stats (stats->map (:stats entry))})
+
+(defn- map->entry [{:keys [chunk-id chunk-bytes chunk-stats]}]
+  (make-chunk-entry chunk-id (chunk/chunk-from-bytes chunk-bytes) (map->stats chunk-stats)))
+
 (defn create-fressian-handlers
   "Create Fressian read/write handlers for PSS nodes and stratum domain types.
 
@@ -175,21 +197,12 @@
       {"stratum.ChunkEntry"
        (reify ReadHandler
          (read [_ reader _tag _component-count]
-           (let [{:keys [chunk-id chunk-bytes chunk-stats]} (.readObject reader)
-                 chunk (chunk/chunk-from-bytes chunk-bytes)
-                 entry-stats (stats/->ChunkStats (:count chunk-stats)
-                                                 (:sum chunk-stats)
-                                                 (:sum-sq chunk-stats)
-                                                 (:min-val chunk-stats)
-                                                 (:max-val chunk-stats)
-                                                 (or (:null-count chunk-stats) 0))]
-             (make-chunk-entry chunk-id chunk entry-stats))))
+           (map->entry (.readObject reader))))
 
        "stratum.ChunkStats"
        (reify ReadHandler
          (read [_ reader _tag _component-count]
-           (let [{:keys [count sum sum-sq min-val max-val null-count]} (.readObject reader)]
-             (stats/->ChunkStats count sum sum-sq min-val max-val (or null-count 0)))))})
+           (map->stats (.readObject reader))))})
 
      :write-handlers
      (merge
@@ -203,15 +216,7 @@
   (reify WriteHandler
     (write [_ writer entry]
       (.writeTag writer "stratum.ChunkEntry" 1)
-      (.writeObject writer {:chunk-id (:chunk-id entry)
-                            :chunk-bytes (chunk/chunk-to-bytes (:chunk entry) (:stats entry))
-                            :chunk-stats (let [s (:stats entry)]
-                                           {:count (:count s)
-                                            :sum (:sum s)
-                                            :sum-sq (:sum-sq s)
-                                            :min-val (:min-val s)
-                                            :max-val (:max-val s)
-                                            :null-count (:null-count s)})}))))
+      (.writeObject writer (entry->map entry)))))
 
 (defn- chunk-stats-write-handler
   "Fressian write handler for ChunkStats records."
@@ -219,12 +224,7 @@
   (reify WriteHandler
     (write [_ writer stats]
       (.writeTag writer "stratum.ChunkStats" 1)
-      (.writeObject writer {:count (:count stats)
-                            :sum (:sum stats)
-                            :sum-sq (:sum-sq stats)
-                            :min-val (:min-val stats)
-                            :max-val (:max-val stats)
-                            :null-count (:null-count stats)}))))
+      (.writeObject writer (stats->map stats)))))
 
 ;; ============================================================================
 ;; Factory Function
@@ -245,25 +245,41 @@
    is querying it."
   16)
 
+(defn- cbor-registry
+  "Our nodes and elements as CBOR, with the names and maps of the Fressian form."
+  [storage-atom]
+  (let [measure-ops (create-measure-ops)]
+    (-> (boring/tag-registry)
+        (pss-cbor/install {:measure-ops     measure-ops
+                           :resolve-storage (fn [_] @storage-atom)
+                           :resolve-cmp     (constantly nil)
+                           :resolve-measure (constantly measure-ops)
+                           :default-bf      BRANCHING_FACTOR})
+        (boring/register-tag 27 @chunk-entry-class
+                             (fn [entry] ["stratum.ChunkEntry" (entry->map entry)]) nil)
+        (boring/register-tag 27 ChunkStats
+                             (fn [stats] ["stratum.ChunkStats" (stats->map stats)]) nil)
+        (boring/register-record "stratum.ChunkEntry" map->entry)
+        (boring/register-record "stratum.ChunkStats" map->stats))))
+
+(defn- node-serializers
+  "The serializers of a store that keeps our nodes. The store decides which one
+   writes; Datahike's writes CBOR. A blob is read by the one that wrote it."
+  [storage-atom]
+  (let [{:keys [read-handlers write-handlers]} (create-fressian-handlers storage-atom)]
+    {:FressianSerializer
+     (fressian-serializer read-handlers
+                          (assoc write-handlers
+                                 @chunk-entry-class {"stratum.ChunkEntry" (chunk-entry-write-handler)}
+                                 ChunkStats {"stratum.ChunkStats" (chunk-stats-write-handler)}))
+     :BoringSerializer (boring-serializer (cbor-registry storage-atom) {:index 0 :incl-metadata? false})}))
+
 (defn attach-pss-handlers
-  "Return `store` with stratum's PSS Fressian read/write handlers
-   attached to its :FressianSerializer. Useful for code paths (e.g.
-   audit) that need to deserialize PSS nodes (Leaf/Branch/ChunkEntry)
-   from konserve directly without creating a full CachedStorage."
+  "Return `store` with stratum's serializers for PSS nodes (Leaf/Branch/ChunkEntry).
+   Useful for code paths (e.g. audit) that read nodes from konserve directly
+   without creating a full CachedStorage."
   [store]
-  (let [storage-atom (atom nil)
-        handlers (create-fressian-handlers storage-atom)
-        chunk-entry-cls @chunk-entry-class
-        all-write-handlers (assoc (:write-handlers handlers)
-                                  chunk-entry-cls
-                                  {"stratum.ChunkEntry" (chunk-entry-write-handler)}
-                                  ChunkStats
-                                  {"stratum.ChunkStats" (chunk-stats-write-handler)})]
-    (assoc store
-           :serializers {:FressianSerializer
-                         (fressian-serializer
-                          (:read-handlers handlers)
-                          all-write-handlers)})))
+  (k/assoc-serializers store (node-serializers (atom nil))))
 
 (defn create-storage
   "Create CachedStorage backed by a konserve store.
@@ -281,20 +297,8 @@
            :or {cache-size DEFAULT_CACHE_SIZE
                 crypto-hash? false}}]
    (let [storage-atom (atom nil)
-         handlers (create-fressian-handlers storage-atom)
-         ;; Add ChunkEntry/ChunkStats write handlers (keyed by class, resolved lazily)
-         chunk-entry-cls @chunk-entry-class
-         all-write-handlers (assoc (:write-handlers handlers)
-                                   chunk-entry-cls
-                                   {"stratum.ChunkEntry" (chunk-entry-write-handler)}
-                                   ChunkStats
-                                   {"stratum.ChunkStats" (chunk-stats-write-handler)})
          config {:crypto-hash? crypto-hash? :cache-size cache-size}
-         store (assoc store
-                      :serializers {:FressianSerializer
-                                    (fressian-serializer
-                                     (:read-handlers handlers)
-                                     all-write-handlers)})
+         store (k/assoc-serializers store (node-serializers storage-atom))
          storage (->CachedStorage
                   store
                   config

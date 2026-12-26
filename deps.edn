@@ -14,13 +14,15 @@
         ;; (replikativ/persistent-sorted-set#32). See test/stratum/cold_index_reads_test.clj.
         org.replikativ/persistent-sorted-set {:mvn/version "0.5.149"}
         ;; konserve for durable storage
-        org.replikativ/konserve {:mvn/version "0.9.375"
+        org.replikativ/konserve {:mvn/version "0.9.427"
                                  :exclusions [org.clojure/clojurescript
                                               com.github.pkpkpk/cljs-node-io
                                               com.github.pkpkpk/fress
                                               org.clojars.mmb90/cljs-cache]}
+        ;; CBOR handlers for index nodes; konserve writes with the same codec
+        org.replikativ/boring {:mvn/version "0.1.45"}
         ;; hasch for content-addressed commit IDs (crypto-hash mode)
-        org.replikativ/hasch {:mvn/version "0.3.96"
+        org.replikativ/hasch {:mvn/version "0.4.105"
                               :exclusions [org.clojure/clojurescript
                                            com.cognitect/transit-cljs]}
         ;; core.cache for LRU caching in PSS-backed storage
@@ -69,7 +71,7 @@
 
  :aliases
  ;; Sibling checkout, for co-development across the replikativ stack.
- ;; Not required to build — konserve 0.9.375 carries `store-id`.
+ ;; Not required to build — konserve carries `store-id` since 0.9.375.
  {:local {:override-deps {org.replikativ/konserve {:local/root "../konserve"}}}
 
   :dev
@@ -226,12 +228,13 @@
   ;; Use published deps (for CI/release)
   :release
   {:override-deps {org.replikativ/persistent-sorted-set {:mvn/version "0.5.149"}
-                   org.replikativ/konserve {:mvn/version "0.9.375"
+                   org.replikativ/konserve {:mvn/version "0.9.427"
                                             :exclusions [org.clojure/clojurescript
                                                          com.github.pkpkpk/cljs-node-io
                                                          com.github.pkpkpk/fress
                                                          org.clojars.mmb90/cljs-cache]}
-                   org.replikativ/hasch {:mvn/version "0.3.96"
+                   org.replikativ/boring {:mvn/version "0.1.45"}
+                   org.replikativ/hasch {:mvn/version "0.4.105"
                                          :exclusions [org.clojure/clojurescript
                                                       com.cognitect/transit-cljs]}}}
 
