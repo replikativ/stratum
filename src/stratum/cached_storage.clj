@@ -272,7 +272,7 @@
                           (assoc write-handlers
                                  @chunk-entry-class {"stratum.ChunkEntry" (chunk-entry-write-handler)}
                                  ChunkStats {"stratum.ChunkStats" (chunk-stats-write-handler)}))
-     :BoringSerializer (boring-serializer (cbor-registry storage-atom) {:index 0})}))
+     :BoringSerializer (boring-serializer (cbor-registry storage-atom) {:index 0 :incl-metadata? false})}))
 
 (defn attach-pss-handlers
   "Return `store` with stratum's serializers for PSS nodes (Leaf/Branch/ChunkEntry).
