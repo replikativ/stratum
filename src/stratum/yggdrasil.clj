@@ -6,6 +6,13 @@
 
   Value semantics: mutating operations return a new system value.
 
+  A UUID or its canonical string selects a snapshot. A keyword selects
+  a branch, including a dataset branch whose name looks like a UUID.
+  Other strings name branches. Omitting the source uses the loaded version.
+
+  Create branches under fresh names. Native dataset collection does not
+  protect standalone index branches. Keep their storage out of that sweep.
+
   Branch management uses yggdrasil-specific konserve keys:
     [:yggdrasil :branches]       → #{:main :feature ...}
     [:yggdrasil :heads branch]   → index-snapshot (full snapshot)"
@@ -51,6 +58,34 @@
   [store branch]
   (let [existing (or (k/get store [:yggdrasil :branches] nil {:sync? true}) #{})]
     (k/assoc store [:yggdrasil :branches] (conj existing branch) {:sync? true})))
+
+(defn- source-id [from]
+  (cond
+    (uuid? from) from
+    (string? from) (when-let [id (parse-uuid from)]
+                     ;; UUID/fromString also accepts abbreviated forms.
+                     (when (.equalsIgnoreCase (str id) from) id))))
+
+(defn- index-source [store idx from]
+  (let [id (if (nil? from) (commit-id-of idx) (source-id from))
+        snapshot (cond
+                   id (storage/load-index-commit store id)
+                   (nil? from) nil
+                   (contains? (ygg-list-branches store) from) (ygg-load-branch store from))]
+    ;; An initially empty index can still fork before its first commit.
+    ;; Never silently turn an explicit miss into an empty branch.
+    (when (and (or id (some? from)) (nil? snapshot))
+      (throw (ex-info "Index branch or commit not found" {:from (or id from)})))
+    snapshot))
+
+(defn- dataset-source [store ds from]
+  (if (nil? from)
+    ds
+    (dataset/load store (or (source-id from)
+                            (cond
+                              (string? from) from
+                              (keyword? from) (name from)
+                              :else (throw (ex-info "Invalid dataset source" {:from from})))))))
 
 (defn- walk-history
   "Walk commit graph from starting commit-ids, collecting snapshot-ids.
@@ -143,39 +178,35 @@
   (branch! [this name] (p/branch! this name nil nil))
   (branch! [this name from] (p/branch! this name from nil))
   (branch! [this name from _opts]
-    ;; Create branch from current state (or from snapshot-id/branch)
-    (let [store store
-          source-branch (if from
-                          (if (keyword? from) from (branch-of idx))
-                          (branch-of idx))
-          source-snapshot (if from
-                            (if (keyword? from)
-                              (ygg-load-branch store from)
-                              (storage/load-index-commit store (parse-uuid (str from))))
-                           ;; No from specified - use current branch
-                            (ygg-load-branch store source-branch))]
-      (ygg-register-branch! store name)
-      ;; If source snapshot exists, copy it to new branch
-      (when source-snapshot
-        ;; Write both as index commit and as branch HEAD
-        (storage/write-index-commit! store (:commit-id source-snapshot) source-snapshot)
-        (ygg-write-branch-head! store name source-snapshot))
-      this))
+    (storage/with-storage-lock
+      store
+      (fn []
+        (let [snapshot (index-source store idx from)]
+          (when (contains? (ygg-list-branches store) name)
+            (throw (ex-info "Index branch already exists" {:branch name})))
+          (if snapshot
+            (ygg-write-branch-head! store name snapshot)
+            ;; A deleted branch from an earlier release can have a stale HEAD.
+            (k/dissoc store [:yggdrasil :heads name] {:sync? true}))
+          (ygg-register-branch! store name)
+          this))))
 
   (delete-branch! [this name] (p/delete-branch! this name nil))
   (delete-branch! [this name _opts]
-    ;; Remove branch from branches set
-    (let [store store
-          current-branches (or (ygg-list-branches store) #{})
-          updated-branches (disj current-branches name)]
-      ;; Update the branches set
-      (k/assoc store [:yggdrasil :branches] updated-branches {:sync? true}))
-    this)
+    (storage/with-storage-lock
+      store
+      (fn []
+        (let [updated (disj (or (ygg-list-branches store) #{}) name)]
+          (k/assoc store [:yggdrasil :branches] updated {:sync? true})
+          (k/dissoc store [:yggdrasil :heads name] {:sync? true})
+          this))))
 
   (checkout [this name] (p/checkout this name nil))
   (checkout [this name _opts]
     ;; Switch to branch - load branch head and create new StratumSystem
     (let [store store
+          _ (when-not (contains? (ygg-list-branches store) name)
+              (throw (ex-info "Index branch not found" {:branch name})))
           snapshot (ygg-load-branch store name)]
       (if snapshot
         ;; Branch has commits - reconstruct index from snapshot
@@ -386,17 +417,17 @@
   (branch! [this name] (p/branch! this name nil nil))
   (branch! [this name from] (p/branch! this name from nil))
   (branch! [_ name from _opts]
-    (let [ds @ds-atom
-          ;; Resolve source dataset
-          source-ds (cond
-                      (nil? from) ds
-                      (string? from) (dataset/load store from)
-                      :else (let [uuid (if (uuid? from) from (parse-uuid (str from)))]
-                              (dataset/load store uuid)))
-          ;; Fork and sync to new branch
-          forked (dataset/fork source-ds)
-          synced (dataset/sync! forked store (if (keyword? name) (clojure.core/name name) name))]
-      (->StratumDatasetSystem (atom synced) store system-name)))
+    ;; Keep lazy source reads and the new ref together under the same
+    ;; per-store lock as dataset sync and native collection.
+    (storage/with-storage-lock
+      store
+      (fn []
+        (let [source-ds (dataset-source store @ds-atom from)
+              branch (if (keyword? name) (clojure.core/name name) name)
+              _ (when (storage/load-dataset-head store branch)
+                  (throw (ex-info "Dataset branch already exists" {:branch branch})))
+              synced (dataset/sync! (dataset/fork source-ds) store branch)]
+          (->StratumDatasetSystem (atom synced) store system-name)))))
 
   (delete-branch! [this name] (p/delete-branch! this name nil))
   (delete-branch! [this name _opts]
