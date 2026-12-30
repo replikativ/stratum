@@ -1999,7 +1999,7 @@
 (defn delete-branch!
   "Delete a dataset branch. Does not delete data (use gc! for that)."
   [store branch]
-  (storage/unregister-dataset-branch! store branch))
+  (storage/with-storage-lock store #(storage/unregister-dataset-branch! store branch)))
 
 ;; ============================================================================
 ;; Temporal Resolution

@@ -369,6 +369,7 @@
         store (:store current)]
     (try
       (is (not= base-id head))
+      (is (= [base-id] (p/history first-version)))
       (p/branch! first-version :loaded)
       (is (= base-id (p/snapshot-id (p/checkout current :loaded))))
       (doseq [[dest source expected] [[:older base-id base-id]
@@ -399,6 +400,7 @@
         current (ygg/create-dataset-system (save [2.0 3.0] "main") store)
         missing (str (random-uuid))]
     (is (thrown? clojure.lang.ExceptionInfo (p/branch! current "main" id)))
+    (is (= [id] (p/history old)))
     (p/branch! current "past" id)
     (is (= 1 (dataset/row-count (dataset/load store "past"))))
     (save [4.0 5.0 6.0] id)
@@ -415,3 +417,22 @@
         (is (thrown? clojure.lang.ExceptionInfo (p/branch! current "bad" bad)))
         (is (= before (p/branches current)))
         (is (nil? (storage/load-dataset-head store "bad")))))))
+
+(deftest collected-sources
+  (let [store (make-test-store)
+        ds (dataset/make-dataset {:x (index/index-from-seq :float64 [1.0])})
+        old (ygg/create-dataset-system (dataset/sync! ds store "old") store)]
+    (dataset/delete-branch! store "old")
+    (is (= 1 (:deleted-dataset-commits (storage/gc! store))))
+    (is (thrown? clojure.lang.ExceptionInfo (p/branch! old :orphan)))
+    (is (nil? (storage/load-dataset-head store "orphan")))
+    (is (empty? (p/branches old)))
+    (p/branch! (ygg/create-dataset-system ds store) :fresh)
+    (is (= 1 (dataset/row-count (dataset/load store "fresh")))))
+  (let [sys (-> (create-test-system) mutate-system (commit-system "detached"))]
+    (try
+      (is (= 1 (:deleted-index-commits (storage/gc! (:store sys)))))
+      (is (thrown? clojure.lang.ExceptionInfo (p/branch! sys :orphan :main)))
+      (is (thrown? clojure.lang.ExceptionInfo (p/branch! sys :orphan)))
+      (is (= #{:main} (p/branches sys)))
+      (finally (close-system sys)))))

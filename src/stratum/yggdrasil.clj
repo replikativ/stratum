@@ -68,10 +68,9 @@
 
 (defn- index-source [store idx from]
   (let [id (if (nil? from) (commit-id-of idx) (source-id from))
-        snapshot (cond
-                   id (storage/load-index-commit store id)
-                   (nil? from) nil
-                   (contains? (ygg-list-branches store) from) (ygg-load-branch store from))]
+        commit (or id (when (and (some? from) (contains? (ygg-list-branches store) from))
+                        (:commit-id (ygg-load-branch store from))))
+        snapshot (when commit (storage/load-index-commit store commit))]
     ;; An initially empty index can still fork before its first commit.
     ;; Never silently turn an explicit miss into an empty branch.
     (when (and (or id (some? from)) (nil? snapshot))
@@ -80,7 +79,12 @@
 
 (defn- dataset-source [store ds from]
   (if (nil? from)
-    ds
+    (do
+      ;; A handle alone does not protect the stored generation against GC.
+      (when-let [id (dataset/generation-id ds)]
+        (when-not (storage/load-dataset-commit store id)
+          (throw (ex-info "Dataset generation no longer present" {:id id}))))
+      ds)
     (dataset/load store (or (source-id from)
                             (cond
                               (string? from) from
@@ -228,11 +232,8 @@
   p/Graphable
   (history [this] (p/history this {}))
   (history [_ opts]
-    (let [store store
-          branch (branch-of idx)
-          branch-snapshot (ygg-load-branch store branch)]
-      (when branch-snapshot
-        (walk-history store [(:commit-id branch-snapshot)] opts))))
+    (when-let [id (commit-id-of idx)]
+      (walk-history store [id] opts)))
 
   (ancestors [this snap-id] (p/ancestors this snap-id nil))
   (ancestors [_ snap-id _opts]
@@ -443,11 +444,8 @@
   p/Graphable
   (history [this] (p/history this {}))
   (history [_ opts]
-    (let [ds @ds-atom
-          branch (or (get-in ds [:commit-info :branch]) "main")
-          head-id (storage/load-dataset-head store branch)]
-      (when head-id
-        (walk-dataset-history store [head-id] opts))))
+    (when-let [id (dataset/generation-id @ds-atom)]
+      (walk-dataset-history store [id] opts)))
 
   (ancestors [this snap-id] (p/ancestors this snap-id nil))
   (ancestors [_ snap-id _opts]
