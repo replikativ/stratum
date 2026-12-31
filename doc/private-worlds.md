@@ -19,9 +19,19 @@ close. Exclude other handles, directory changes, raw storage access and
 native maintenance. Never reuse a path or UUID after failed enrollment.
 An existing store must remain separate. Import its data explicitly into
 a new persistent in-memory `:int64` or `:float64` column index or a dataset
-of such indices. Apply `stratum.dataset/ensure-indexed` to a fresh array
-dataset first. Preserve native dictionary encodings and use serializable
+of such indices. Preserve native dictionary encodings and use serializable
 metadata. Keep `:crypto-hash?` disabled throughout.
+
+For raw arrays pass `(world/index-dataset dataset)` as the initial value.
+Call it directly on the original dataset. Native index snapshots encode
+nulls as `Long/MIN_VALUE`, floating-point NaN or a null dictionary code.
+This helper checks that raw validity bits agree with that convention
+before building indexes. Ordinary `stratum.dataset/ensure-indexed` drops
+the original bitmap, so the owner cannot check it after that conversion.
+Re-encode incompatible inputs explicitly. The private format rejects
+separate validity bitmaps on indexed columns, `:no-sentinel-null?` and
+non-nullable column overrides. Bitemporal axes declared in dataset
+metadata retain their native non-nullable semantics.
 
 ```clojure
 (require '[stratum.index :as idx]

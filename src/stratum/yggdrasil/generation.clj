@@ -93,6 +93,43 @@
                  (or (nil? original) (= (idx/idx-datatype original) (idx/idx-datatype value))))
     (reject!)))
 
+(defn- same-validity? [expected supplied n]
+  ;; Ignore padding beyond the last row. nil is the all-valid fast path.
+  (or (and (nil? expected) (nil? supplied))
+      (and (or (nil? supplied)
+               (and (instance? (Class/forName "[J") supplied)
+                    (= (chunk/bitmap-entry-count n) (alength ^longs supplied))))
+           (loop [i 0]
+             (cond
+               (= i n) true
+               (= (or (nil? expected) (chunk/validity-row-valid? expected i))
+                  (or (nil? supplied) (chunk/validity-row-valid? supplied i))) (recur (inc i))
+               :else false)))))
+
+(defn- check-null-encoding! [value]
+  (let [axes (ds/bitemporal-config value)]
+    (doseq [[name {:keys [type data validity no-sentinel-null? nullable? axis-kw]}] (ds/columns value)]
+      (let [{:keys [from-col to-col]} (get axes axis-kw)
+            axis? (and axis-kw (or (= name from-col) (= name to-col)))]
+        ;; The native snapshot re-derives axis tags from dataset metadata.
+        ;; Ordinary columns can only re-derive nulls from sentinel bytes.
+        (when (or no-sentinel-null?
+                  (and (false? nullable?) (not axis?))
+                  (if data
+                    (let [n (ds/row-count value)]
+                      (not (or (and axis? (nil? validity))
+                               (same-validity? (chunk/scan-validity data type n) validity n))))
+                    (some? validity)))
+          (throw (p/unsupported :null-encoding
+                                "Use native sentinel nulls. Re-encode explicit validity before indexing."
+                                {:column name})))))))
+
+(defn index-dataset [value]
+  ;; ensure-indexed drops a raw bitmap. Check it before that information
+  ;; disappears, including a caller's all-valid interpretation of sentinel bytes.
+  (check-null-encoding! value)
+  (ds/ensure-indexed value))
+
 (defn- check-dataset! [original value]
   (when-not (and (instance? StratumDataset value)
                  (not (:crypto-hash? (ds/metadata value)))
@@ -101,6 +138,7 @@
                  (or (nil? original) (and (= (ds/ds-name original) (ds/ds-name value))
                                           (= (ds/schema original) (ds/schema value)))))
     (reject!))
+  (check-null-encoding! value)
   (doseq [[name {:keys [index type]}] (ds/columns value)]
     (check-index! (when original (get-in (ds/columns original) [name :index])) index)
     (when-not (and (= type (idx/idx-datatype index)) (= (ds/row-count value) (idx/idx-length index)))

@@ -20,7 +20,7 @@
 (defn- initial [kind]
   (case kind
     :index (idx/index-from-seq :int64 [0 1 2])
-    :dataset (ds/ensure-indexed
+    :dataset (world/index-dataset
               (ds/make-dataset {:a (long-array [0 1 2])
                                 :b (double-array [1.5 2.5 3.5])
                                 :tag (into-array String ["a" "b" "a"])}))))
@@ -290,3 +290,37 @@
          (p/release! s ["b"])
          (is (pos? (world/collect! s)))
          (is (= 1 (p/with-checkpoint s b value))))))))
+
+(deftest checked-null-import
+  (let [dataset #(ds/make-dataset {:n %})]
+    (doseq [column [{:type :int64 :data (long-array [7 8]) :validity (long-array [1])}
+                    {:type :int64 :data (long-array [Long/MIN_VALUE])}
+                    {:type :float64 :data (double-array [Double/NaN]) :nullable? false}
+                    {:type :int64 :data (long-array [Long/MIN_VALUE]) :no-sentinel-null? true}]]
+      (is (thrown-with-msg? Exception #"sentinel nulls" (world/index-dataset (dataset column)))))
+    (doseq [flags [{:validity (long-array [1])} {:no-sentinel-null? true} {:nullable? false}]]
+      (scratch
+       (fn [path epoch]
+         (let [col (merge {:type :int64 :source :index :index (initial :index)} flags)]
+           (is (thrown-with-msg? Exception #"sentinel nulls"
+                                 (world/create! path epoch :dataset (dataset col))))))))
+    (scratch
+     (fn [path epoch]
+       (let [value (world/index-dataset
+                    (ds/make-dataset {:i (long-array [42 Long/MIN_VALUE])
+                                      :f (double-array [1.5 Double/NaN])
+                                      :s (into-array String ["yes" nil])
+                                      :from (long-array [Long/MIN_VALUE 10])
+                                      :to (long-array [10 Long/MAX_VALUE])}
+                                     {:metadata {:bitemporal {:valid {:from-col :from :to-col :to}}}}))]
+         (with-open [o (world/create! path epoch :dataset value)] (is (uuid? (p/snapshot-id o))))
+         (with-open [o (world/reopen! path epoch :dataset)]
+           (let [s (configure o)]
+             (p/with-checkpoint
+               s (p/checkpoint-id s)
+               (fn [ds]
+                 (doseq [name [:i :f :s]]
+                   (let [index (get-in (ds/columns ds) [name :index])]
+                     (is (= [1] (vec (:validity (idx/idx-materialize-to-array-with-validity index)))))))
+                 (is (false? (:nullable? (ds/column ds :from))))
+                 (is (= Long/MIN_VALUE (idx/idx-get (:index (ds/column ds :from)) 0))))))))))))

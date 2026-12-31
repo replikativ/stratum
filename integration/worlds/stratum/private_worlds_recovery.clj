@@ -40,7 +40,7 @@
 
 (defn- author! [dir path]
   (let [epoch (random-uuid)
-        seed (ds/ensure-indexed (ds/make-dataset {:x (long-array [1]) :y (long-array [9])}))]
+        seed (world/index-dataset (ds/make-dataset {:x (long-array [1]) :y (long-array [9])}))]
     (save! dir {:epoch epoch})
     (with-open [raw (world/create! path epoch :dataset seed)]
       (let [provider (y/world-store raw {:exclusive? true})

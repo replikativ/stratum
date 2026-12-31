@@ -215,6 +215,12 @@
        (backend/recover! backend)
        owner))))
 
+(defn index-dataset
+  "Check a fresh array dataset's native null encoding before converting
+   it to persistent column indexes. Use this before create! for raw data."
+  [dataset]
+  (gen/index-dataset dataset))
+
 (defn create!
   "Enroll a new dedicated local directory from a fresh in-memory value."
   [path epoch kind initial]
