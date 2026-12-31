@@ -168,7 +168,12 @@
 (defn list-dataset-branches
   "List all registered dataset branches."
   [store]
-  (k/get store [:datasets :branches] nil {:sync? true}))
+  (let [branches (k/get store [:datasets :branches] nil {:sync? true})]
+    ;; A dedicated private-world store fences old collectors with a
+    ;; non-seqable seed UUID. No native branch can authorize its sweep.
+    (when (uuid? branches)
+      (throw (ex-info "Dedicated generation owner required" {:type ::managed-store})))
+    branches))
 
 (defn register-dataset-branch!
   "Register a new dataset branch in the branch set (atomic read-modify-write)."

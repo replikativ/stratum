@@ -392,6 +392,10 @@ Stratum is part of the [Replikativ](https://github.com/replikativ) ecosystem - a
 
 All share copy-on-write semantics and can be branched together via Yggdrasil.
 
+[Private Stratum worlds](doc/private-worlds.md) let Spindel fork a dedicated
+local index or dataset, retain changes for review and recover after a restart.
+This optional interface keeps its initial generation fixed.
+
 When stratum runs embedded as a datahike secondary index it shares datahike's
 konserve store, which is why its garbage collection contributes marks instead
 of sweeping — see

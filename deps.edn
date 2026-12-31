@@ -164,6 +164,18 @@
               "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"]
    :main-opts ["-m" "cognitect.test-runner"]}
 
+  ;; Opt-in private worlds use released providers independently of the
+  ;; ordinary Yggdrasil compatibility profile and normal library build.
+  :worlds
+  {:extra-paths ["integration/worlds"]
+   :extra-deps {org.replikativ/yggdrasil {:mvn/version "0.5.79"}
+                org.replikativ/spindel {:mvn/version "0.3.244"}}
+   :override-deps {org.replikativ/yggdrasil {:mvn/version "0.5.79"}
+                   org.replikativ/konserve {:mvn/version "0.9.431"}
+                   org.replikativ/partial-cps {:mvn/version "0.1.82"}}
+   :jvm-opts ["--add-modules=jdk.incubator.vector"
+              "--enable-native-access=ALL-UNNAMED"]}
+
   ;; CI test alias (no local yggdrasil dep, excludes yggdrasil tests)
   :ci
   {:extra-paths ["test" "notebooks"]
