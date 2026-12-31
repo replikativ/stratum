@@ -349,10 +349,22 @@
            (async/close! done-ch))))
      done-ch)))
 
+(def ^:dynamic *synchronous-flush?*
+  "An exclusive generation writer needs each write acknowledged before it
+   can seal its snapshot. The ordinary pipelined flush remains the default."
+  false)
+
 (defn flush-writes!
   "Blocking flush. See `flush-writes-ch!` for the channel-returning variant."
   [^CachedStorage storage]
-  (async/<!! (flush-writes-ch! storage)))
+  (if *synchronous-flush?*
+    (let [queue (.-pending-writes storage)
+          pending @queue]
+      (doseq [[address node] pending]
+        (k/assoc (.-store storage) address node {:immutable? true} {:sync? true}))
+      (swap! queue #(into [] (drop (count pending)) %))
+      nil)
+    (async/<!! (flush-writes-ch! storage))))
 
 (defn flush-storages-ch!
   "Drain pending writes from a *collection* of CachedStorages in a single

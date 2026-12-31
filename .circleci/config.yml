@@ -69,6 +69,11 @@ jobs:
       - run:
           name: Run tests
           command: clojure -M:release:test
+      - run:
+          name: Check private worlds and recover interrupted installs
+          command: |
+            clojure -M:release:test:worlds -d integration/worlds -n stratum.private-worlds-test
+            bash scripts/private-worlds.sh
 
   backward-compatibility:
     executor: clojure-java22
